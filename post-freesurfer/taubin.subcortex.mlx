@@ -1,0 +1,9 @@
+<!DOCTYPE FilterScript>
+<FilterScript>
+ <filter name="Taubin Smooth">
+  <Param name="lambda" type="RichFloat" tooltip="The lambda parameter of the Taubin Smoothing algorithm" value="0.6" description="Lambda"/>
+  <Param name="mu" type="RichFloat" tooltip="The mu parameter of the Taubin Smoothing algorithm" value="-0.53" description="mu"/>
+  <Param name="stepSmoothNum" type="RichInt" tooltip="The number of times that the taubin smoothing is iterated. Usually it requires a larger number of iteration than the classical laplacian" value="10" description="Smoothing steps"/>
+  <Param name="Selected" type="RichBool" tooltip="If checked the filter is performed only on the selected faces" value="false" description="Affect only selected faces"/>
+ </filter>
+</FilterScript>

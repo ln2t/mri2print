@@ -1,0 +1,8 @@
+<!DOCTYPE FilterScript>
+<FilterScript>
+ <filter name="ScaleDependent Laplacian Smooth">
+  <Param type="RichInt" value="100" name="stepSmoothNum"/>
+  <Param type="RichAbsPerc" value="0.19995" min="0" name="delta" max="12.4812"/>
+  <Param type="RichBool" value="false" name="Selected"/>
+ </filter>
+</FilterScript>

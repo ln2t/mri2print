@@ -1,0 +1,4 @@
+echo 'solid final.stl' > final.stl
+sed '/solid vcg/d' cortical.stl >> final.stl
+sed '/solid vcg/d' subcortical.stl >> final.stl
+echo 'endsolid final.stl' >> final.stl

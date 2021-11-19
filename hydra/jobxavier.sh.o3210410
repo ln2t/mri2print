@@ -1,0 +1,4 @@
+Job ID: 3210410.master01.hydra.brussel.vsc
+Job Name: jobxavier.sh
+Resources Requested: nodes=1:ppn=1,walltime=35:00:00,pmem=4gb,mem=4294967296b,neednodes=1:ppn=1,nice=0
+Resources Used: cput=00:00:00,vmem=0kb,walltime=00:00:01,mem=0kb,energy_used=0
