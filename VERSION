@@ -1,0 +1,4 @@
+# mri2print version
+# This file is the single source of truth for the version number
+# Format: MAJOR.MINOR.PATCH
+VERSION="2.1.0"

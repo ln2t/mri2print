@@ -29,6 +29,21 @@ freesurfer/reconall/log.txt
 # Scheduler outputs from Hydra/SGE jobs
 hydra/*.o[0-9]*
 hydra/*.e[0-9]*
+*.o[0-9]*
+*.e[0-9]*
+slurm-*.out
+slurm-*.err
+*.pbs
+*.sbatch
+
+# Root-level runtime artifacts (when launched from repository root)
+work/
+logs/
+tmp/
+*.out
+*.err
+*.trace
+nohup.out
 
 # Common local output/build artifacts
 output/

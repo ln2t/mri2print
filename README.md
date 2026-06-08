@@ -348,14 +348,16 @@ mri2print/
 ├── VERSION                    # Version number (single source of truth)
 ├── CHANGELOG.md               # Release history
 ├── mri2print.def              # Apptainer container definition
-├── README.md
-└── LICENSE
+└── README.md
 
 Output directory structure:
 output/
 ├── sub-<id>_desc-*.stl.gz     # 3D mesh files (various combinations)
 └── sub-<id>_provenance.log    # Processing log with command line and parameters
 ```
+
+This repository intentionally focuses on the current CLI and container workflow.
+Legacy/manual pipelines and cluster-specific job scripts are not part of the maintained structure.
 
 ---
 
