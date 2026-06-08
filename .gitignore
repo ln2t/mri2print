@@ -1,4 +1,52 @@
 .DS_Store
-**/*.nii
-**/*.gz
+
+# Local tooling/editor state
+.continue/
+.claude/
+.vscode/
+
+# Project-local helper wrapper
 .gitwrapper.sh
+
+# Neuroimaging source/derived volumes
+**/*.nii
+**/*.nii.gz
+**/*.mgz
+**/*.mgh
+
+# Generated meshes and compressed mesh outputs
+**/*.stl
+**/*.stl.gz
+**/*.obj
+**/*.ply
+
+# Runtime logs and temporary files
+*.log
+*.tmp
+*.tmp.*
+freesurfer/reconall/log.txt
+
+# Scheduler outputs from Hydra/SGE jobs
+hydra/*.o[0-9]*
+hydra/*.e[0-9]*
+*.o[0-9]*
+*.e[0-9]*
+slurm-*.out
+slurm-*.err
+*.pbs
+*.sbatch
+
+# Root-level runtime artifacts (when launched from repository root)
+work/
+logs/
+tmp/
+*.out
+*.err
+*.trace
+nohup.out
+
+# Common local output/build artifacts
+output/
+build/
+dist/
+*.sif

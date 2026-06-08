@@ -1,2 +1,0 @@
-qsub /work/arovai/projects/mri2print/code/hydra/jobs/jobxavier.sh
-qsub /work/arovai/projects/mri2print/code/hydra/jobs/jobantonin.sh

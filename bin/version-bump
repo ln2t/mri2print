@@ -1,0 +1,294 @@
+#!/usr/bin/env bash
+# =============================================================================
+# version-bump - Bump the mri2print version number
+# =============================================================================
+# Usage: version-bump [major|minor|patch] [--tag] [--no-commit]
+#
+# Examples:
+#   version-bump patch          # 2.0.0 -> 2.0.1
+#   version-bump minor          # 2.0.0 -> 2.1.0
+#   version-bump major          # 2.0.0 -> 3.0.0
+#   version-bump patch --tag    # Also creates a git tag
+# =============================================================================
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_ROOT="${SCRIPT_DIR}/.."
+VERSION_FILE="${PROJECT_ROOT}/VERSION"
+DEF_FILE="${PROJECT_ROOT}/mri2print.def"
+CHANGELOG_FILE="${PROJECT_ROOT}/CHANGELOG.md"
+
+# Colors
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[0;33m'
+BLUE='\033[0;34m'
+RESET='\033[0m'
+
+usage() {
+    cat << EOF
+${BLUE}version-bump${RESET} - Bump the mri2print version number
+
+${YELLOW}USAGE${RESET}
+    version-bump <major|minor|patch> [OPTIONS]
+    version-bump --show
+
+${YELLOW}COMMANDS${RESET}
+    major       Bump major version (x.0.0) - breaking changes
+    minor       Bump minor version (0.x.0) - new features
+    patch       Bump patch version (0.0.x) - bug fixes
+    --show      Show current version and exit
+
+${YELLOW}OPTIONS${RESET}
+    --tag           Create a git tag for the new version
+    --no-commit     Don't create a git commit (just update files)
+    -h, --help      Show this help message
+
+${YELLOW}EXAMPLES${RESET}
+    version-bump patch              # 2.0.0 -> 2.0.1
+    version-bump minor --tag        # 2.0.0 -> 2.1.0, creates v2.1.0 tag
+    version-bump major --no-commit  # Just update files, don't commit
+
+EOF
+}
+
+get_current_version() {
+    if [[ -f "${VERSION_FILE}" ]]; then
+        grep -E '^VERSION=' "${VERSION_FILE}" | cut -d'"' -f2
+    else
+        echo "0.0.0"
+    fi
+}
+
+bump_version() {
+    local current="$1"
+    local bump_type="$2"
+
+    local major minor patch
+    IFS='.' read -r major minor patch <<< "${current}"
+
+    case "${bump_type}" in
+        major)
+            major=$((major + 1))
+            minor=0
+            patch=0
+            ;;
+        minor)
+            minor=$((minor + 1))
+            patch=0
+            ;;
+        patch)
+            patch=$((patch + 1))
+            ;;
+        *)
+            echo -e "${RED}Error: Invalid bump type '${bump_type}'${RESET}" >&2
+            exit 1
+            ;;
+    esac
+
+    echo "${major}.${minor}.${patch}"
+}
+
+update_version_file() {
+    local new_version="$1"
+    cat > "${VERSION_FILE}" << EOF
+# mri2print version
+# This file is the single source of truth for the version number
+# Format: MAJOR.MINOR.PATCH
+VERSION="${new_version}"
+EOF
+}
+
+update_def_file() {
+    local new_version="$1"
+    if [[ -f "${DEF_FILE}" ]]; then
+        # Update the Version label in the .def file
+        sed -i "s/^    Version .*/    Version ${new_version}/" "${DEF_FILE}"
+        echo -e "${GREEN}Updated${RESET} ${DEF_FILE}"
+    fi
+}
+
+update_changelog() {
+    local new_version="$1"
+    local date_str
+    date_str=$(date '+%Y-%m-%d')
+
+    if [[ ! -f "${CHANGELOG_FILE}" ]]; then
+        # Create new changelog
+        cat > "${CHANGELOG_FILE}" << EOF
+# Changelog
+
+All notable changes to mri2print will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [${new_version}] - ${date_str}
+
+### Added
+- Initial versioned release
+
+### Changed
+
+### Fixed
+
+EOF
+    else
+        # Add new version section at the top (after the header)
+        local temp_file
+        temp_file=$(mktemp)
+
+        # Find the line number of the first version entry or end of header
+        local insert_line
+        insert_line=$(grep -n "^## \[" "${CHANGELOG_FILE}" | head -1 | cut -d: -f1)
+
+        if [[ -z "${insert_line}" ]]; then
+            # No existing version entries, append to end
+            cat >> "${CHANGELOG_FILE}" << EOF
+
+## [${new_version}] - ${date_str}
+
+### Added
+
+### Changed
+
+### Fixed
+
+EOF
+        else
+            # Insert new version section before the first existing one
+            head -n $((insert_line - 1)) "${CHANGELOG_FILE}" > "${temp_file}"
+            cat >> "${temp_file}" << EOF
+## [${new_version}] - ${date_str}
+
+### Added
+
+### Changed
+
+### Fixed
+
+EOF
+            tail -n +${insert_line} "${CHANGELOG_FILE}" >> "${temp_file}"
+            mv "${temp_file}" "${CHANGELOG_FILE}"
+        fi
+    fi
+    echo -e "${GREEN}Updated${RESET} ${CHANGELOG_FILE}"
+}
+
+create_git_commit() {
+    local new_version="$1"
+
+    if ! git rev-parse --git-dir > /dev/null 2>&1; then
+        echo -e "${YELLOW}Warning: Not a git repository, skipping commit${RESET}" >&2
+        return 0
+    fi
+
+    git add "${VERSION_FILE}" "${DEF_FILE}" "${CHANGELOG_FILE}" 2>/dev/null || true
+    git commit -m "chore: bump version to ${new_version}" || {
+        echo -e "${YELLOW}Warning: No changes to commit${RESET}" >&2
+    }
+}
+
+create_git_tag() {
+    local new_version="$1"
+
+    if ! git rev-parse --git-dir > /dev/null 2>&1; then
+        echo -e "${YELLOW}Warning: Not a git repository, skipping tag${RESET}" >&2
+        return 0
+    fi
+
+    local tag_name="v${new_version}"
+    git tag -a "${tag_name}" -m "Release ${new_version}" || {
+        echo -e "${RED}Error: Failed to create tag ${tag_name}${RESET}" >&2
+        return 1
+    }
+    echo -e "${GREEN}Created tag:${RESET} ${tag_name}"
+    echo -e "${YELLOW}Don't forget to push the tag:${RESET} git push origin ${tag_name}"
+}
+
+main() {
+    local bump_type=""
+    local create_tag=false
+    local create_commit=true
+    local show_only=false
+
+    # Parse arguments
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -h|--help)
+                usage
+                exit 0
+                ;;
+            --show)
+                show_only=true
+                shift
+                ;;
+            --tag)
+                create_tag=true
+                shift
+                ;;
+            --no-commit)
+                create_commit=false
+                shift
+                ;;
+            major|minor|patch)
+                bump_type="$1"
+                shift
+                ;;
+            *)
+                echo -e "${RED}Error: Unknown argument '$1'${RESET}" >&2
+                usage
+                exit 1
+                ;;
+        esac
+    done
+
+    local current_version
+    current_version=$(get_current_version)
+
+    if [[ "${show_only}" == true ]]; then
+        echo "${current_version}"
+        exit 0
+    fi
+
+    if [[ -z "${bump_type}" ]]; then
+        echo -e "${RED}Error: Bump type required (major, minor, or patch)${RESET}" >&2
+        echo ""
+        usage
+        exit 1
+    fi
+
+    local new_version
+    new_version=$(bump_version "${current_version}" "${bump_type}")
+
+    echo -e "${BLUE}Bumping version:${RESET} ${current_version} -> ${GREEN}${new_version}${RESET}"
+    echo ""
+
+    # Update files
+    update_version_file "${new_version}"
+    echo -e "${GREEN}Updated${RESET} ${VERSION_FILE}"
+
+    update_def_file "${new_version}"
+    update_changelog "${new_version}"
+
+    echo ""
+
+    # Git operations
+    if [[ "${create_commit}" == true ]]; then
+        create_git_commit "${new_version}"
+    fi
+
+    if [[ "${create_tag}" == true ]]; then
+        create_git_tag "${new_version}"
+    fi
+
+    echo ""
+    echo -e "${GREEN}Version bumped to ${new_version}${RESET}"
+
+    if [[ "${create_tag}" == false ]]; then
+        echo -e "${YELLOW}Tip: Use --tag to create a git tag for releases${RESET}"
+    fi
+}
+
+main "$@"

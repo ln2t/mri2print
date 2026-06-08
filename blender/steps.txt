@@ -1,6 +1,0 @@
-- load .stl
-- decimate 0.0001
-- select faces and propagate
-- laplacian smooth modifier 100
-- flatten/smooth bump
-- remesh smooth octree D8

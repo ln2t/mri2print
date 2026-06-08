@@ -1,0 +1,775 @@
+#!/usr/bin/env bash
+# =============================================================================
+# mri2print - Convert FreeSurfer output to 3D-printable STL files
+# =============================================================================
+# Adapted from: https://riojournal.com/articles.php?id=10398
+# Author: Antonin Rovai
+# =============================================================================
+
+set -euo pipefail
+
+# -----------------------------------------------------------------------------
+# Script location and library loading
+# -----------------------------------------------------------------------------
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly SCRIPT_DIR
+readonly SCRIPT_NAME="$(basename "${BASH_SOURCE[0]}")"
+
+# Load version from VERSION file (single source of truth)
+VERSION_FILE="${SCRIPT_DIR}/../VERSION"
+if [[ -f "${VERSION_FILE}" ]]; then
+    # shellcheck source=../VERSION
+    source "${VERSION_FILE}"
+else
+    VERSION="unknown"
+fi
+readonly VERSION
+
+# Load utility library
+# shellcheck source=../lib/utils.sh
+source "${SCRIPT_DIR}/../lib/utils.sh"
+
+# -----------------------------------------------------------------------------
+# Default configuration
+# -----------------------------------------------------------------------------
+DEFAULT_FREESURFER_HOME="${FREESURFER_HOME:-/opt/freesurfer}"
+DEFAULT_MESHGEOMETRY="/opt/meshgeometry/meshgeometry_linux"
+DEFAULT_TRIDECIMATOR="/opt/vcglib/apps/tridecimator/tridecimator"
+DEFAULT_MESHLABSERVER="/usr/bin/meshlabserver"
+DEFAULT_DECIMATION_TARGET="10000000000"
+
+# MeshLab filter scripts (relative to script directory)
+CORTEX_FILTER="${SCRIPT_DIR}/filters/taubin.cortex.mlx"
+SUBCORTEX_FILTER="${SCRIPT_DIR}/filters/taubin.subcortex.mlx"
+
+# Default Taubin smoothing parameters
+DEFAULT_CORTEX_LAMBDA="0.6"
+DEFAULT_CORTEX_MU="-0.6"
+DEFAULT_CORTEX_ITERATIONS="70"
+DEFAULT_SUBCORTEX_LAMBDA="0.6"
+DEFAULT_SUBCORTEX_MU="-0.53"
+DEFAULT_SUBCORTEX_ITERATIONS="10"
+
+# Custom Taubin parameters (empty means use defaults from MLX files)
+CUSTOM_CORTEX_LAMBDA=""
+CUSTOM_CORTEX_MU=""
+CUSTOM_CORTEX_ITERATIONS=""
+CUSTOM_SUBCORTEX_LAMBDA=""
+CUSTOM_SUBCORTEX_MU=""
+CUSTOM_SUBCORTEX_ITERATIONS=""
+
+# -----------------------------------------------------------------------------
+# Global variables (set by CLI parsing)
+# -----------------------------------------------------------------------------
+SUBJECT_ID=""
+FREESURFER_DIR=""
+OUTPUT_DIR=""
+KEEP_WORK_DIR=false
+SKIP_CORTEX=false
+SKIP_SUBCORTEX=false
+COMPRESS_OUTPUT=true
+DECIMATION_TARGET="${DEFAULT_DECIMATION_TARGET}"
+ORIGINAL_CMD_LINE=""
+
+# Tool paths (can be overridden)
+MESHGEOMETRY="${DEFAULT_MESHGEOMETRY}"
+TRIDECIMATOR="${DEFAULT_TRIDECIMATOR}"
+MESHLABSERVER="${DEFAULT_MESHLABSERVER}"
+
+# -----------------------------------------------------------------------------
+# Help and usage
+# -----------------------------------------------------------------------------
+usage() {
+    cat << EOF
+${BOLD}mri2print${RESET} - Convert FreeSurfer brain reconstruction to 3D-printable STL
+
+${BOLD}USAGE${RESET}
+    ${SCRIPT_NAME} [OPTIONS] <subject_id>
+    ${SCRIPT_NAME} --freesurfer-dir <path> [OPTIONS] <subject_id>
+
+${BOLD}DESCRIPTION${RESET}
+    This tool converts FreeSurfer recon-all output into 3D-printable STL mesh
+    files. It processes both cortical surfaces and subcortical structures,
+    applies smoothing filters, and generates various output combinations.
+
+${BOLD}ARGUMENTS${RESET}
+    subject_id              Subject identifier (with or without 'sub-' prefix)
+
+${BOLD}OPTIONS${RESET}
+    ${BOLD}Input/Output${RESET}
+    -f, --freesurfer-dir <path>
+                            Path to FreeSurfer subject directory
+                            (default: \$DERIVATIVES/freesurfer/reconall/sub-<id>)
+    -o, --output-dir <path>
+                            Output directory for STL files
+                            (default: \$DERIVATIVES/post-freesurfer/sub-<id>)
+    -d, --derivatives <path>
+                            Base derivatives directory
+                            (default: ./derivatives)
+
+    ${BOLD}Processing${RESET}
+    --decimation <n>        Target vertex count for mesh decimation
+                            (default: ${DEFAULT_DECIMATION_TARGET})
+    --skip-cortex           Skip cortical surface processing
+    --skip-subcortex        Skip subcortical structure processing
+    --no-compress           Don't gzip the output STL files
+
+    ${BOLD}Cortex Smoothing (Taubin filter)${RESET}
+    --cortex-lambda <f>     Lambda parameter for cortex smoothing (default: ${DEFAULT_CORTEX_LAMBDA})
+                            Controls smoothing strength (positive = shrink)
+    --cortex-mu <f>         Mu parameter for cortex smoothing (default: ${DEFAULT_CORTEX_MU})
+                            Controls inflation (negative = expand)
+    --cortex-iterations <n> Number of smoothing iterations for cortex (default: ${DEFAULT_CORTEX_ITERATIONS})
+                            Higher = smoother but may lose cortical detail
+
+    ${BOLD}Subcortex Smoothing (Taubin filter)${RESET}
+    --subcortex-lambda <f>  Lambda parameter for subcortex smoothing (default: ${DEFAULT_SUBCORTEX_LAMBDA})
+    --subcortex-mu <f>      Mu parameter for subcortex smoothing (default: ${DEFAULT_SUBCORTEX_MU})
+    --subcortex-iterations <n>
+                            Number of smoothing iterations for subcortex (default: ${DEFAULT_SUBCORTEX_ITERATIONS})
+
+    ${BOLD}Tool Paths${RESET}
+    --meshgeometry <path>   Path to meshgeometry executable
+                            (default: ${DEFAULT_MESHGEOMETRY})
+    --tridecimator <path>   Path to tridecimator executable
+                            (default: ${DEFAULT_TRIDECIMATOR})
+    --meshlabserver <path>  Path to meshlabserver executable
+                            (default: ${DEFAULT_MESHLABSERVER})
+    --freesurfer-home <path>
+                            FreeSurfer installation directory
+                            (default: \$FREESURFER_HOME or ${DEFAULT_FREESURFER_HOME})
+    --freesurfer-shim <path>
+                            Path to a shim executable that can invoke FreeSurfer
+                            commands (e.g. a small wrapper that calls a SIF via apptainer)
+
+    ${BOLD}General${RESET}
+    -v, --verbose           Increase verbosity (can be used multiple times)
+    -q, --quiet             Suppress all output except errors
+    --keep-work             Keep intermediate working files
+    --log-file <path>       Write logs to file
+    -h, --help              Show this help message
+    --version               Show version information
+
+${BOLD}EXAMPLES${RESET}
+    # Basic usage with default paths
+    ${SCRIPT_NAME} xavier
+
+    # Specify FreeSurfer directory explicitly
+    ${SCRIPT_NAME} -f /data/freesurfer/sub-xavier xavier
+
+    # Custom output directory with verbose output
+    ${SCRIPT_NAME} -v -o /tmp/brain_models xavier
+
+    # Process only cortex, keep working files for debugging
+    ${SCRIPT_NAME} --skip-subcortex --keep-work -vv xavier
+
+    # Full custom configuration
+    ${SCRIPT_NAME} \\
+        --freesurfer-dir /data/fs/sub-001 \\
+        --output-dir /output/models \\
+        --decimation 5000000 \\
+        --log-file /logs/mri2print.log \\
+        -v \\
+        001
+
+${BOLD}OUTPUT FILES${RESET}
+    The following STL files are generated in the output directory:
+
+    sub-<id>_desc-full.stl              Complete brain (cortex + subcortical)
+    sub-<id>_desc-cortex.stl            Both hemispheres cortex
+    sub-<id>_desc-cortex_lh.stl         Left hemisphere cortex
+    sub-<id>_desc-cortex_rh.stl         Right hemisphere cortex
+    sub-<id>_desc-full_lh.stl           Left hemisphere + subcortical
+    sub-<id>_desc-full_rh.stl           Right hemisphere + subcortical
+    sub-<id>_desc-subcortical.stl       Brainstem and cerebellum
+    sub-<id>_desc-subcortical_lh.stl    Left subcortical structures
+    sub-<id>_desc-subcortical_rh.stl    Right subcortical structures
+
+${BOLD}REQUIRED INPUT${RESET}
+    FreeSurfer subject directory must contain:
+    - mri/aseg.mgz          Subcortical segmentation
+    - mri/norm.mgz          Normalized T1 image
+    - surf/lh.pial          Left hemisphere pial surface
+    - surf/rh.pial          Right hemisphere pial surface
+
+${BOLD}SEE ALSO${RESET}
+    Project: https://github.com/arovai/mri2print
+    Reference: Madan (2015) - Creating 3D visualizations of MRI data
+EOF
+}
+
+version() {
+    echo "${SCRIPT_NAME} version ${VERSION}"
+    echo ""
+    echo "Project: https://github.com/arovai/mri2print"
+    echo "License: MIT"
+
+    # Show git info if available
+    if git rev-parse --git-dir > /dev/null 2>&1; then
+        local git_hash
+        git_hash=$(git rev-parse --short HEAD 2>/dev/null || echo "unknown")
+        local git_branch
+        git_branch=$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo "unknown")
+        echo "Git: ${git_branch} (${git_hash})"
+    fi
+}
+
+# -----------------------------------------------------------------------------
+# CLI argument parsing
+# -----------------------------------------------------------------------------
+parse_args() {
+    local derivatives_dir=""
+    
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -h|--help)
+                usage
+                exit 0
+                ;;
+            --version)
+                version
+                exit 0
+                ;;
+            -v|--verbose)
+                VERBOSITY=$((VERBOSITY + 1))
+                shift
+                ;;
+            -q|--quiet)
+                VERBOSITY=0
+                shift
+                ;;
+            -f|--freesurfer-dir)
+                FREESURFER_DIR="$2"
+                shift 2
+                ;;
+            -o|--output-dir)
+                OUTPUT_DIR="$2"
+                shift 2
+                ;;
+            -d|--derivatives)
+                derivatives_dir="$2"
+                shift 2
+                ;;
+            --decimation)
+                DECIMATION_TARGET="$2"
+                shift 2
+                ;;
+            --skip-cortex)
+                SKIP_CORTEX=true
+                shift
+                ;;
+            --skip-subcortex)
+                SKIP_SUBCORTEX=true
+                shift
+                ;;
+            --no-compress)
+                COMPRESS_OUTPUT=false
+                shift
+                ;;
+            --keep-work)
+                KEEP_WORK_DIR=true
+                shift
+                ;;
+            --log-file)
+                LOG_FILE="$2"
+                shift 2
+                ;;
+            --meshgeometry)
+                MESHGEOMETRY="$2"
+                shift 2
+                ;;
+            --tridecimator)
+                TRIDECIMATOR="$2"
+                shift 2
+                ;;
+            --meshlabserver)
+                MESHLABSERVER="$2"
+                shift 2
+                ;;
+            --freesurfer-home)
+                DEFAULT_FREESURFER_HOME="$2"
+                shift 2
+                ;;
+            --freesurfer-shim)
+                FREESURFER_SHIM="$2"
+                shift 2
+                ;;
+            --cortex-lambda)
+                CUSTOM_CORTEX_LAMBDA="$2"
+                shift 2
+                ;;
+            --cortex-mu)
+                CUSTOM_CORTEX_MU="$2"
+                shift 2
+                ;;
+            --cortex-iterations)
+                CUSTOM_CORTEX_ITERATIONS="$2"
+                shift 2
+                ;;
+            --subcortex-lambda)
+                CUSTOM_SUBCORTEX_LAMBDA="$2"
+                shift 2
+                ;;
+            --subcortex-mu)
+                CUSTOM_SUBCORTEX_MU="$2"
+                shift 2
+                ;;
+            --subcortex-iterations)
+                CUSTOM_SUBCORTEX_ITERATIONS="$2"
+                shift 2
+                ;;
+            -*)
+                die "Unknown option: $1. Use --help for usage information."
+                ;;
+            *)
+                if [[ -z "${SUBJECT_ID}" ]]; then
+                    SUBJECT_ID="$1"
+                else
+                    die "Unexpected argument: $1. Use --help for usage information."
+                fi
+                shift
+                ;;
+        esac
+    done
+    
+    # Validate subject ID
+    if [[ -z "${SUBJECT_ID}" ]]; then
+        die "Subject ID is required. Use --help for usage information."
+    fi
+    SUBJECT_ID=$(validate_subject_id "${SUBJECT_ID}")
+    
+    # Set default paths if not specified
+    derivatives_dir="${derivatives_dir:-./derivatives}"
+    
+    if [[ -z "${FREESURFER_DIR}" ]]; then
+        FREESURFER_DIR="${derivatives_dir}/freesurfer/reconall/sub-${SUBJECT_ID}"
+    fi
+    
+    if [[ -z "${OUTPUT_DIR}" ]]; then
+        OUTPUT_DIR="${derivatives_dir}/post-freesurfer/sub-${SUBJECT_ID}"
+    fi
+    
+    # Initialize log file if specified
+    if [[ -n "${LOG_FILE}" ]]; then
+        ensure_dir "$(dirname "${LOG_FILE}")"
+        echo "# mri2print log - $(date)" > "${LOG_FILE}"
+    fi
+}
+
+# -----------------------------------------------------------------------------
+# Dependency validation
+# -----------------------------------------------------------------------------
+validate_dependencies() {
+    log_info "Validating dependencies..."
+    
+    # FreeSurfer setup (accepts a shim if no native installation is available)
+    setup_freesurfer "${DEFAULT_FREESURFER_HOME}" "${FREESURFER_SHIM:-}"
+    
+    # Required FreeSurfer commands
+    require_command "mri_convert" "FreeSurfer mri_convert"
+    require_command "mri_binarize" "FreeSurfer mri_binarize"
+    require_command "mri_pretess" "FreeSurfer mri_pretess"
+    require_command "mri_tessellate" "FreeSurfer mri_tessellate"
+    require_command "mris_convert" "FreeSurfer mris_convert"
+    
+    # FSL
+    require_command "fslmaths" "FSL fslmaths"
+    
+    # External tools
+    require_executable "${MESHGEOMETRY}" "meshgeometry"
+    # tridecimator is optional: if not present we'll skip decimation or use meshlabserver
+    if [[ -x "${TRIDECIMATOR}" ]]; then
+        require_executable "${TRIDECIMATOR}" "tridecimator"
+    else
+        log_warn "tridecimator not found at ${TRIDECIMATOR}; decimation will be skipped or handled by meshlabserver if available"
+        TRIDECIMATOR=""
+    fi
+    require_executable "${MESHLABSERVER}" "meshlabserver"
+    
+    # Filter scripts
+    require_file "${CORTEX_FILTER}" "Cortex filter script"
+    require_file "${SUBCORTEX_FILTER}" "Subcortex filter script"
+    
+    log_success "All dependencies validated"
+}
+
+# -----------------------------------------------------------------------------
+# Input validation
+# -----------------------------------------------------------------------------
+validate_inputs() {
+    log_info "Validating input files..."
+    
+    require_dir "${FREESURFER_DIR}" "FreeSurfer subject directory"
+    require_file "${FREESURFER_DIR}/mri/aseg.mgz" "Subcortical segmentation (aseg.mgz)"
+    require_file "${FREESURFER_DIR}/mri/norm.mgz" "Normalized T1 (norm.mgz)"
+    
+    if [[ "${SKIP_CORTEX}" != true ]]; then
+        require_file "${FREESURFER_DIR}/surf/lh.pial" "Left hemisphere pial surface"
+        require_file "${FREESURFER_DIR}/surf/rh.pial" "Right hemisphere pial surface"
+    fi
+    
+    log_success "All input files validated"
+}
+
+# -----------------------------------------------------------------------------
+# Processing functions
+# -----------------------------------------------------------------------------
+
+process_cortex() {
+    local hemi="$1"
+    local work_dir="$2"
+    local input_file="${FREESURFER_DIR}/surf/${hemi}.pial"
+    local work_prefix="${work_dir}/${hemi}.pial"
+    local output_file="${work_dir}/${hemi}.stl"
+    
+    log_info "Processing ${hemi} cortex..."
+    
+    # Convert FreeSurfer surface to PLY
+    log_debug "Converting to PLY format..."
+    run_cmd "Convert ${hemi} to PLY" \
+        "${MESHGEOMETRY}" -i "${input_file}" -o "${work_prefix}.ply"
+    
+    # Decimate mesh (if tridecimator is available)
+    if [[ -n "${TRIDECIMATOR}" ]]; then
+        log_debug "Decimating mesh (target: ${DECIMATION_TARGET} vertices)..."
+        run_cmd "Decimate ${hemi} mesh" \
+            "${TRIDECIMATOR}" "${work_prefix}.ply" "${work_prefix}.dec.ply" "${DECIMATION_TARGET}"
+    else
+        log_warn "tridecimator not available; attempting decimation with meshlabserver"
+        # Create a temporary MLX based on the template and set TargetFaceNum
+        local tmpl="${SCRIPT_DIR}/filters/decimate.mlx"
+        local tmpmlx="${work_dir}/decimate_${hemi}.mlx"
+        if [[ -f "${tmpl}" ]]; then
+            # Copy template and replace TargetFaceNum value
+            cp "${tmpl}" "${tmpmlx}"
+            sed -i "s/value=\"[0-9]*\"/value=\"${DECIMATION_TARGET}\"/1" "${tmpmlx}" || true
+            # Run meshlabserver to decimate
+            if [[ -x "${MESHLABSERVER}" ]]; then
+                run_cmd "Meshlab decimate ${hemi}" \
+                    "${MESHLABSERVER}" -i "${work_prefix}.ply" -s "${tmpmlx}" -o "${work_prefix}.dec.ply" -om vc
+            else
+                log_warn "meshlabserver not found; falling back to full-resolution mesh"
+                cp "${work_prefix}.ply" "${work_prefix}.dec.ply"
+            fi
+        else
+            log_warn "decimation template not found (${tmpl}); using full-resolution mesh"
+            cp "${work_prefix}.ply" "${work_prefix}.dec.ply"
+        fi
+    fi
+    
+    # Apply smoothing filter
+    log_debug "Applying Taubin smoothing filter..."
+    run_cmd "Smooth ${hemi} mesh" \
+        "${MESHLABSERVER}" -i "${work_prefix}.dec.ply" -s "${CORTEX_FILTER}" -o "${output_file}" -m "sa"
+    
+    log_success "${hemi} cortex processed"
+}
+
+process_subcortex() {
+    local work_dir="$1"
+    local aseg="${FREESURFER_DIR}/mri/aseg.mgz"
+    local norm="${FREESURFER_DIR}/mri/norm.mgz"
+    
+    log_info "Processing subcortical structures..."
+    
+    # Convert aseg to NIfTI
+    log_debug "Converting aseg.mgz to NIfTI..."
+    run_cmd "Convert aseg to NIfTI" \
+        mri_convert "${aseg}" "${work_dir}/subcortical.nii"
+    
+    # Binarize to exclude cortical labels
+    # These labels are excluded: cortex, ventricles, white matter, etc.
+    log_debug "Binarizing subcortical mask..."
+    run_cmd "Binarize subcortical mask" \
+        mri_binarize \
+            --i "${work_dir}/subcortical.nii" \
+            --match 2 3 24 31 41 42 63 72 77 51 52 13 12 43 50 4 11 26 58 49 10 17 18 53 54 44 5 80 14 15 30 62 \
+            --inv \
+            --o "${work_dir}/bin.nii"
+    
+    # Apply mask
+    log_debug "Applying binary mask..."
+    run_cmd "Apply mask" \
+        fslmaths "${work_dir}/subcortical.nii" \
+            -mul "${work_dir}/bin.nii" \
+            "${work_dir}/subcortical.nii.gz"
+    
+    # Prepare for pretess
+    cp "${work_dir}/subcortical.nii.gz" "${work_dir}/subcortical_tmp.nii.gz"
+    gunzip -f "${work_dir}/subcortical_tmp.nii.gz"
+    
+    # Run mri_pretess for each subcortical label
+    # Labels: cerebellum (7,8,46,47), brainstem (16), ventral DC (28,60), corpus callosum (251-255)
+    log_debug "Running mri_pretess for topology correction..."
+    local labels=(7 8 16 28 46 47 60 251 252 253 254 255)
+    for label in "${labels[@]}"; do
+        run_cmd "Pretess label ${label}" \
+            mri_pretess "${work_dir}/subcortical_tmp.nii" \
+                "${label}" \
+                "${norm}" \
+                "${work_dir}/subcortical_tmp.nii"
+    done
+    
+    # Binarize for tessellation
+    run_cmd "Binarize for tessellation" \
+        fslmaths "${work_dir}/subcortical_tmp.nii" -bin "${work_dir}/subcortical_bin.nii"
+    
+    # Split into hemispheres (x=126 is approximate midline)
+    log_debug "Splitting into hemispheres..."
+    run_cmd "Extract left hemisphere" \
+        fslmaths "${work_dir}/subcortical_tmp.nii" \
+            -roi 126 -1 0 -1 0 -1 0 -1 \
+            -bin "${work_dir}/subcortical_lh_bin.nii"
+    
+    run_cmd "Extract right hemisphere" \
+        fslmaths "${work_dir}/subcortical_tmp.nii" \
+            -roi 0 126 0 -1 0 -1 0 -1 \
+            -bin "${work_dir}/subcortical_rh_bin.nii"
+    
+    # Tessellate each hemisphere
+    log_debug "Tessellating hemispheres..."
+    for hemi in lh rh; do
+        run_cmd "Tessellate ${hemi}" \
+            mri_tessellate "${work_dir}/subcortical_${hemi}_bin.nii.gz" 1 "${work_dir}/subcortical_${hemi}"
+        
+        run_cmd "Convert ${hemi} to STL" \
+            mris_convert "${work_dir}/subcortical_${hemi}" "${work_dir}/subcortical_tmp_${hemi}.stl"
+        
+        run_cmd "Smooth ${hemi} subcortex" \
+            "${MESHLABSERVER}" -i "${work_dir}/subcortical_tmp_${hemi}.stl" \
+                -s "${SUBCORTEX_FILTER}" \
+                -o "${work_dir}/subcortical_${hemi}.stl" \
+                -m "sa"
+    done
+    
+    log_success "Subcortical structures processed"
+}
+
+assemble_outputs() {
+    local work_dir="$1"
+    local subject="sub-${SUBJECT_ID}"
+    
+    log_info "Assembling output STL files..."
+    
+    ensure_dir "${OUTPUT_DIR}"
+    
+    # Define output files
+    local outputs=()
+    
+    # Cortex outputs
+    if [[ "${SKIP_CORTEX}" != true ]]; then
+        # Individual hemispheres (just copy and convert)
+        for hemi in lh rh; do
+            run_cmd "Finalize ${hemi} cortex" \
+                "${MESHLABSERVER}" -i "${work_dir}/${hemi}.stl" \
+                    -o "${OUTPUT_DIR}/${subject}_desc-cortex_${hemi}.stl"
+            outputs+=("${OUTPUT_DIR}/${subject}_desc-cortex_${hemi}.stl")
+        done
+        
+        # Combined cortex
+        combine_stl_files "${work_dir}/cortex_combined.stl" \
+            "${work_dir}/rh.stl" "${work_dir}/lh.stl"
+        run_cmd "Finalize combined cortex" \
+            "${MESHLABSERVER}" -i "${work_dir}/cortex_combined.stl" \
+                -o "${OUTPUT_DIR}/${subject}_desc-cortex.stl"
+        outputs+=("${OUTPUT_DIR}/${subject}_desc-cortex.stl")
+    fi
+    
+    # Subcortex outputs
+    if [[ "${SKIP_SUBCORTEX}" != true ]]; then
+        # Individual hemispheres
+        for hemi in lh rh; do
+            run_cmd "Finalize ${hemi} subcortex" \
+                "${MESHLABSERVER}" -i "${work_dir}/subcortical_${hemi}.stl" \
+                    -o "${OUTPUT_DIR}/${subject}_desc-subcortical_${hemi}.stl"
+            outputs+=("${OUTPUT_DIR}/${subject}_desc-subcortical_${hemi}.stl")
+        done
+        
+        # Combined subcortex
+        combine_stl_files "${work_dir}/subcortical_combined.stl" \
+            "${work_dir}/subcortical_lh.stl" "${work_dir}/subcortical_rh.stl"
+        run_cmd "Finalize combined subcortex" \
+            "${MESHLABSERVER}" -i "${work_dir}/subcortical_combined.stl" \
+                -o "${OUTPUT_DIR}/${subject}_desc-subcortical.stl"
+        outputs+=("${OUTPUT_DIR}/${subject}_desc-subcortical.stl")
+    fi
+    
+    # Full brain outputs (if both cortex and subcortex processed)
+    if [[ "${SKIP_CORTEX}" != true ]] && [[ "${SKIP_SUBCORTEX}" != true ]]; then
+        # Full brain per hemisphere
+        for hemi in lh rh; do
+            combine_stl_files "${work_dir}/full_${hemi}.stl" \
+                "${work_dir}/${hemi}.stl" "${work_dir}/subcortical_${hemi}.stl"
+            run_cmd "Finalize ${hemi} full brain" \
+                "${MESHLABSERVER}" -i "${work_dir}/full_${hemi}.stl" \
+                    -o "${OUTPUT_DIR}/${subject}_desc-full_${hemi}.stl"
+            outputs+=("${OUTPUT_DIR}/${subject}_desc-full_${hemi}.stl")
+        done
+        
+        # Complete full brain
+        combine_stl_files "${work_dir}/full_brain.stl" \
+            "${work_dir}/rh.stl" "${work_dir}/lh.stl" \
+            "${work_dir}/subcortical_lh.stl" "${work_dir}/subcortical_rh.stl"
+        run_cmd "Finalize full brain" \
+            "${MESHLABSERVER}" -i "${work_dir}/full_brain.stl" \
+                -o "${OUTPUT_DIR}/${subject}_desc-full.stl"
+        outputs+=("${OUTPUT_DIR}/${subject}_desc-full.stl")
+    fi
+    
+    # Compress outputs if requested
+    if [[ "${COMPRESS_OUTPUT}" == true ]]; then
+        log_info "Compressing output files..."
+        for output in "${outputs[@]}"; do
+            if [[ -f "${output}" ]]; then
+                gzip -f "${output}"
+                log_debug "Compressed: ${output}.gz"
+            fi
+        done
+    fi
+    
+    log_success "Output assembly complete"
+}
+
+# -----------------------------------------------------------------------------
+# Cleanup
+# -----------------------------------------------------------------------------
+cleanup() {
+    local work_dir="$1"
+    
+    if [[ "${KEEP_WORK_DIR}" == true ]]; then
+        log_info "Keeping work directory: ${work_dir}"
+    else
+        log_debug "Cleaning up work directory..."
+        rm -rf "${work_dir}"
+    fi
+}
+
+# -----------------------------------------------------------------------------
+# Main execution
+# -----------------------------------------------------------------------------
+main() {
+    local start_time
+    start_time=$(date +%s)
+
+    # Capture original command line before parsing
+    ORIGINAL_CMD_LINE="$0 $*"
+
+    # Parse command line arguments
+    parse_args "$@"
+    
+    # Print header
+    log_info "${BOLD}mri2print${RESET} v${VERSION}"
+    log_info "Subject: ${SUBJECT_ID}"
+    log_info "FreeSurfer directory: ${FREESURFER_DIR}"
+    log_info "Output directory: ${OUTPUT_DIR}"
+    
+    # Validate everything
+    validate_dependencies
+    validate_inputs
+    
+    # Create work directory
+    local work_dir="${OUTPUT_DIR}/work"
+    clean_dir "${work_dir}"
+
+    # Create custom filter files if any Taubin parameters were specified
+    if [[ -n "${CUSTOM_CORTEX_LAMBDA}" || -n "${CUSTOM_CORTEX_MU}" || -n "${CUSTOM_CORTEX_ITERATIONS}" ]]; then
+        local cortex_lambda="${CUSTOM_CORTEX_LAMBDA:-${DEFAULT_CORTEX_LAMBDA}}"
+        local cortex_mu="${CUSTOM_CORTEX_MU:-${DEFAULT_CORTEX_MU}}"
+        local cortex_iter="${CUSTOM_CORTEX_ITERATIONS:-${DEFAULT_CORTEX_ITERATIONS}}"
+        CORTEX_FILTER="${work_dir}/taubin.cortex.custom.mlx"
+        create_taubin_filter "${CORTEX_FILTER}" "${cortex_lambda}" "${cortex_mu}" "${cortex_iter}"
+        log_info "Using custom cortex filter: lambda=${cortex_lambda}, mu=${cortex_mu}, iterations=${cortex_iter}"
+    fi
+
+    if [[ -n "${CUSTOM_SUBCORTEX_LAMBDA}" || -n "${CUSTOM_SUBCORTEX_MU}" || -n "${CUSTOM_SUBCORTEX_ITERATIONS}" ]]; then
+        local subcortex_lambda="${CUSTOM_SUBCORTEX_LAMBDA:-${DEFAULT_SUBCORTEX_LAMBDA}}"
+        local subcortex_mu="${CUSTOM_SUBCORTEX_MU:-${DEFAULT_SUBCORTEX_MU}}"
+        local subcortex_iter="${CUSTOM_SUBCORTEX_ITERATIONS:-${DEFAULT_SUBCORTEX_ITERATIONS}}"
+        SUBCORTEX_FILTER="${work_dir}/taubin.subcortex.custom.mlx"
+        create_taubin_filter "${SUBCORTEX_FILTER}" "${subcortex_lambda}" "${subcortex_mu}" "${subcortex_iter}"
+        log_info "Using custom subcortex filter: lambda=${subcortex_lambda}, mu=${subcortex_mu}, iterations=${subcortex_iter}"
+    fi
+
+    # Calculate total steps
+    local total_steps=2
+    [[ "${SKIP_CORTEX}" != true ]] && total_steps=$((total_steps + 2))
+    [[ "${SKIP_SUBCORTEX}" != true ]] && total_steps=$((total_steps + 1))
+    local current_step=0
+    
+    # Process cortex
+    if [[ "${SKIP_CORTEX}" != true ]]; then
+        current_step=$((current_step + 1))
+        log_step ${current_step} ${total_steps} "Processing left hemisphere cortex"
+        process_cortex "lh" "${work_dir}"
+        
+        current_step=$((current_step + 1))
+        log_step ${current_step} ${total_steps} "Processing right hemisphere cortex"
+        process_cortex "rh" "${work_dir}"
+    fi
+    
+    # Process subcortex
+    if [[ "${SKIP_SUBCORTEX}" != true ]]; then
+        current_step=$((current_step + 1))
+        log_step ${current_step} ${total_steps} "Processing subcortical structures"
+        process_subcortex "${work_dir}"
+    fi
+    
+    # Assemble outputs
+    current_step=$((current_step + 1))
+    log_step ${current_step} ${total_steps} "Assembling output files"
+    assemble_outputs "${work_dir}"
+
+    # Write provenance log
+    local provenance_file="${OUTPUT_DIR}/sub-${SUBJECT_ID}_provenance.log"
+    local cortex_params="Cortex smoothing: lambda=${CUSTOM_CORTEX_LAMBDA:-${DEFAULT_CORTEX_LAMBDA}}, mu=${CUSTOM_CORTEX_MU:-${DEFAULT_CORTEX_MU}}, iterations=${CUSTOM_CORTEX_ITERATIONS:-${DEFAULT_CORTEX_ITERATIONS}}"
+    local subcortex_params="Subcortex smoothing: lambda=${CUSTOM_SUBCORTEX_LAMBDA:-${DEFAULT_SUBCORTEX_LAMBDA}}, mu=${CUSTOM_SUBCORTEX_MU:-${DEFAULT_SUBCORTEX_MU}}, iterations=${CUSTOM_SUBCORTEX_ITERATIONS:-${DEFAULT_SUBCORTEX_ITERATIONS}}"
+    local decimation_params="Decimation target: ${DECIMATION_TARGET}"
+    local skip_params="Skip cortex: ${SKIP_CORTEX}, Skip subcortex: ${SKIP_SUBCORTEX}"
+    local compress_params="Compress output: ${COMPRESS_OUTPUT}"
+
+    write_provenance_log "${provenance_file}" \
+        "${ORIGINAL_CMD_LINE}" \
+        "${VERSION}" \
+        "${SUBJECT_ID}" \
+        "${FREESURFER_DIR}" \
+        "${OUTPUT_DIR}" \
+        "${cortex_params}" \
+        "${subcortex_params}" \
+        "${decimation_params}" \
+        "${skip_params}" \
+        "${compress_params}"
+
+    log_info "Provenance log: ${provenance_file}"
+
+    # Cleanup
+    current_step=$((current_step + 1))
+    log_step ${current_step} ${total_steps} "Cleanup"
+    cleanup "${work_dir}"
+    
+    # Print summary
+    local end_time
+    end_time=$(date +%s)
+    local duration=$((end_time - start_time))
+    local minutes=$((duration / 60))
+    local seconds=$((duration % 60))
+    
+    log_success "Processing complete!"
+    log_info "Duration: ${minutes}m ${seconds}s"
+    log_info "Output directory: ${OUTPUT_DIR}"
+    
+    if [[ "${COMPRESS_OUTPUT}" == true ]]; then
+        log_info "Output files (gzipped):"
+    else
+        log_info "Output files:"
+    fi
+    
+    local ext=""
+    [[ "${COMPRESS_OUTPUT}" == true ]] && ext=".gz"
+    
+    ls -lh "${OUTPUT_DIR}"/*"${ext}" 2>/dev/null | while read -r line; do
+        log_info "  ${line}"
+    done
+}
+
+# Run main function
+main "$@"

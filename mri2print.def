@@ -1,0 +1,532 @@
+Bootstrap: docker
+From: ubuntu:22.04
+
+%labels
+    Author Antonin Rovai
+    Version 2.1.0
+    Description mri2print - Convert FreeSurfer brain reconstructions to 3D-printable STL files
+
+%help
+    mri2print - Convert FreeSurfer brain reconstructions to 3D-printable STL files
+
+    This container includes all dependencies:
+    - FreeSurfer 7.4.1 (mri_convert, mri_binarize, mri_pretess, mri_tessellate, mris_convert)
+    - FSL (fslmaths)
+    - pymeshlab (Python mesh processing library)
+    - meshgeometry
+
+    IMPORTANT: FreeSurfer requires a license file. You must bind-mount your license:
+        apptainer run -B /path/to/license.txt:/opt/freesurfer/license.txt mri2print.sif ...
+
+    Usage:
+        apptainer run -B license.txt:/opt/freesurfer/license.txt mri2print.sif <subject_id> [options]
+        apptainer run mri2print.sif --help
+
+    Example:
+        apptainer run -B ~/freesurfer_license.txt:/opt/freesurfer/license.txt \
+            -B /data:/data mri2print.sif -f /data/freesurfer/sub-01 -o /data/output sub-01
+
+    For more information, see: https://github.com/arovai/mri2print
+
+%environment
+    # FreeSurfer
+    export FREESURFER_HOME=/opt/freesurfer
+    export SUBJECTS_DIR=/opt/freesurfer/subjects
+    export FS_LICENSE=/opt/freesurfer/license.txt
+
+    # FSL
+    export FSLDIR=/opt/fsl
+    export PATH=$FSLDIR/bin:$PATH
+    export FSLOUTPUTTYPE=NIFTI_GZ
+    . ${FSLDIR}/etc/fslconf/fsl.sh 2>/dev/null || true
+    
+    # mri2print
+    export PATH=/opt/mri2print/bin:$PATH
+    
+    # Disable colored output in container by default
+    export NO_COLOR=1
+
+%files
+    # Copy mri2print files into container
+    bin /opt/mri2print/bin
+    lib /opt/mri2print/lib
+    VERSION /opt/mri2print/VERSION
+
+%post
+    # Set non-interactive frontend
+    export DEBIAN_FRONTEND=noninteractive
+    export TZ=UTC
+    
+    # Update and install base dependencies
+    apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        curl \
+        wget \
+        git \
+        build-essential \
+        cmake \
+        python3 \
+        python3-pip \
+        bc \
+        dc \
+        file \
+    libgomp1 \
+    libgl1-mesa-glx \
+    libgl1-mesa-dev \
+    libglu1-mesa \
+    libglu1-mesa-dev \
+    freeglut3-dev \
+        libxrender1 \
+        libxcursor1 \
+        libxft2 \
+        libxinerama1 \
+        libxi6 \
+        libxrandr2 \
+        libxss1 \
+        libxt6 \
+        libquadmath0 \
+        zlib1g-dev \
+        libgtk2.0-0 \
+        tcsh \
+        gawk \
+        libqt5opengl5 \
+        libqt5xml5 \
+        qtbase5-dev \
+        unzip \
+        gzip \
+        tar \
+        xvfb \
+        && rm -rf /var/lib/apt/lists/*
+
+    # =========================================================================
+    # Install FreeSurfer 7.4.1
+    # =========================================================================
+    echo "Installing FreeSurfer 7.4.1..."
+    cd /opt
+
+    # Download FreeSurfer (try multiple methods for robustness)
+    FS_URL="https://surfer.nmr.mgh.harvard.edu/pub/dist/freesurfer/7.4.1/freesurfer-linux-ubuntu22_amd64-7.4.1.tar.gz"
+
+    echo "Downloading FreeSurfer from: ${FS_URL}"
+
+    # Try wget first, then curl as fallback
+    if ! wget --no-check-certificate -q --show-progress "${FS_URL}" -O freesurfer.tar.gz; then
+        echo "wget failed, trying curl..."
+        if ! curl -L -k -o freesurfer.tar.gz "${FS_URL}"; then
+            echo "ERROR: Failed to download FreeSurfer"
+            exit 1
+        fi
+    fi
+
+    # Verify download
+    if [ ! -s freesurfer.tar.gz ]; then
+        echo "ERROR: FreeSurfer download is empty or failed"
+        exit 1
+    fi
+
+    echo "Extracting FreeSurfer..."
+    tar --no-same-owner -xzf freesurfer.tar.gz
+    rm freesurfer.tar.gz
+
+    # Remove unnecessary components to reduce image size (keep only what mri2print needs)
+    # Required: mri_convert, mri_binarize, mri_pretess, mri_tessellate, mris_convert
+    cd /opt/freesurfer
+
+    # Remove large unnecessary directories
+    rm -rf subjects average diffusion fsafd fsfast matlab mni trctrain tktools \
+           lib/qt lib/vtk lib/tcltktixblt docs Sessions 2>/dev/null || true
+
+    # Remove GUI tools we don't need
+    rm -f bin/freeview bin/tkmedit bin/tksurfer bin/tkregister* bin/qdec* 2>/dev/null || true
+
+    # Create placeholder for license file (user must bind-mount their own)
+    touch /opt/freesurfer/license.txt
+    echo "# Placeholder - bind-mount your FreeSurfer license file here" > /opt/freesurfer/license.txt
+
+    echo "FreeSurfer 7.4.1 installed"
+
+    # =========================================================================
+    # Install FSL 6.0.5 (legacy tarball - more reliable than conda installer)
+    # =========================================================================
+    echo "Installing FSL 6.0.5..."
+    cd /opt
+
+    # Download FSL tarball directly
+    FSL_URL="https://fsl.fmrib.ox.ac.uk/fsldownloads/fsl-6.0.5-centos7_64.tar.gz"
+    echo "Downloading FSL from ${FSL_URL}..."
+
+    if ! wget --no-check-certificate -q --show-progress "${FSL_URL}" -O fsl.tar.gz; then
+        echo "wget failed, trying curl..."
+        if ! curl -L -k -o fsl.tar.gz "${FSL_URL}"; then
+            echo "ERROR: Failed to download FSL"
+            exit 1
+        fi
+    fi
+
+    # Verify download
+    if [ ! -s fsl.tar.gz ]; then
+        echo "ERROR: FSL download is empty or failed"
+        exit 1
+    fi
+
+    echo "Extracting FSL..."
+    tar --no-same-owner -xzf fsl.tar.gz
+    rm fsl.tar.gz
+
+    # FSL extracts to 'fsl' directory, move to /opt/fsl if needed
+    if [ -d /opt/fsl/fsl ]; then
+        mv /opt/fsl/fsl/* /opt/fsl/
+        rmdir /opt/fsl/fsl
+    fi
+
+    # Set up FSL environment
+    export FSLDIR=/opt/fsl
+    export PATH=${FSLDIR}/bin:$PATH
+
+    # Create fsl.sh config if it doesn't exist
+    mkdir -p ${FSLDIR}/etc/fslconf
+    cat > ${FSLDIR}/etc/fslconf/fsl.sh << 'FSLCONF'
+FSLDIR=/opt/fsl
+PATH=${FSLDIR}/bin:${PATH}
+export FSLDIR PATH
+FSLOUTPUTTYPE=NIFTI_GZ
+export FSLOUTPUTTYPE
+FSLCONF
+
+    # Verify FSL installation
+    if [ ! -x "${FSLDIR}/bin/fslmaths" ]; then
+        echo "ERROR: FSL installation failed - fslmaths not found"
+        ls -la ${FSLDIR}/bin/ | head -20
+        exit 1
+    fi
+
+    # Remove unnecessary FSL components to reduce image size (keep fslmaths and dependencies)
+    cd /opt/fsl
+    rm -rf doc data/atlases data/standard data/first data/possum refdoc src tcl 2>/dev/null || true
+
+    echo "FSL 6.0.5 installed at ${FSLDIR}"
+
+
+    # =========================================================================
+    # Install pymeshlab (replaces meshlabserver for headless mesh processing)
+    # =========================================================================
+    echo "Installing pymeshlab..."
+    pip3 install --trusted-host pypi.org --trusted-host pypi.python.org --trusted-host files.pythonhosted.org pymeshlab
+
+    # Verify pymeshlab installation
+    if python3 -c "import pymeshlab" 2>/dev/null; then
+        echo "pymeshlab installed successfully"
+    else
+        echo "ERROR: pymeshlab installation failed"
+        exit 1
+    fi
+
+    # Create pymeshlab wrapper script for mesh operations (decimation, smoothing)
+    # Use /usr/bin/python3 explicitly to avoid FSL's Python from bind-mount
+    cat > /opt/mri2print/bin/pymeshlab-filter << 'PYMESH'
+#!/usr/bin/python3
+"""
+pymeshlab-filter: Apply mesh filters using pymeshlab.
+Replacement for meshlabserver that works headlessly without X11/Qt display.
+
+Usage:
+    pymeshlab-filter -i INPUT -o OUTPUT [-s FILTER_SCRIPT] [-m OUTPUT_MASK]
+
+Filter scripts supported:
+    decimate.mlx      - Quadric edge collapse decimation
+    taubin.cortex.mlx - Taubin smoothing (70 iterations, lambda=0.6, mu=-0.6)
+    taubin.subcortex.mlx - Taubin smoothing (10 iterations, lambda=0.6, mu=-0.53)
+"""
+import argparse
+import sys
+import os
+import xml.etree.ElementTree as ET
+import pymeshlab
+
+def parse_mlx_filter(mlx_path):
+    """Parse MLX filter script to extract filter parameters."""
+    if not os.path.exists(mlx_path):
+        return None, {}
+
+    tree = ET.parse(mlx_path)
+    root = tree.getroot()
+
+    for filter_elem in root.findall('filter'):
+        filter_name = filter_elem.get('name', '')
+        params = {}
+        for param in filter_elem.findall('Param'):
+            pname = param.get('name')
+            ptype = param.get('type')
+            pvalue = param.get('value')
+            if ptype == 'RichInt':
+                params[pname] = int(pvalue)
+            elif ptype == 'RichFloat':
+                params[pname] = float(pvalue)
+            elif ptype == 'RichBool':
+                params[pname] = pvalue.lower() == 'true'
+            else:
+                params[pname] = pvalue
+        return filter_name, params
+
+    return None, {}
+
+def apply_decimation(ms, params):
+    """Apply quadric edge collapse decimation."""
+    target_faces = params.get('TargetFaceNum', 10000)
+    current_faces = ms.current_mesh().face_number()
+
+    # If target is >= current face count, skip decimation (no-op)
+    if target_faces >= current_faces:
+        print(f"Decimation skipped: target ({target_faces}) >= current faces ({current_faces})", file=sys.stderr)
+        return
+
+    # Calculate target percentage (pymeshlab uses 0-1 range)
+    target_perc = float(target_faces) / float(current_faces)
+
+    ms.meshing_decimation_quadric_edge_collapse(
+        targetperc=target_perc,
+        preserveboundary=params.get('PreserveBoundary', True),
+        preservenormal=params.get('PreserveNormal', True),
+        preservetopology=params.get('PreserveTopology', True),
+        optimalplacement=params.get('OptimalPlacement', True),
+        planarquadric=params.get('PlanarSimplification', False)
+    )
+    print(f"Decimated from {current_faces} to {ms.current_mesh().face_number()} faces", file=sys.stderr)
+
+def apply_taubin_smoothing(ms, params):
+    """Apply Taubin smoothing filter."""
+    iterations = params.get('stepSmoothNum', 10)
+    lambda_val = float(params.get('lambda', 0.6))
+    mu_val = float(params.get('mu', -0.53))
+
+    ms.apply_coord_taubin_smoothing(
+        stepsmoothnum=iterations,
+        lambda_=lambda_val,
+        mu=mu_val
+    )
+    print(f"Applied Taubin smoothing: {iterations} iterations, lambda={lambda_val}, mu={mu_val}", file=sys.stderr)
+
+def main():
+    parser = argparse.ArgumentParser(description='Apply mesh filters using pymeshlab')
+    parser.add_argument('-i', '--input', required=True, help='Input mesh file')
+    parser.add_argument('-o', '--output', required=True, help='Output mesh file')
+    parser.add_argument('-s', '--script', help='MLX filter script (optional)')
+    parser.add_argument('-m', '--mask', help='Output mask (ignored, for compatibility)')
+    parser.add_argument('-om', dest='mask2', help='Output mask (ignored, for compatibility)')
+    args = parser.parse_args()
+
+    # Load mesh
+    ms = pymeshlab.MeshSet()
+    ms.load_new_mesh(args.input)
+    print(f"Loaded mesh: {ms.current_mesh().vertex_number()} vertices, {ms.current_mesh().face_number()} faces", file=sys.stderr)
+
+    if args.script:
+        filter_name, params = parse_mlx_filter(args.script)
+        script_basename = os.path.basename(args.script)
+
+        if 'decimate' in script_basename.lower() or 'Decimation' in (filter_name or ''):
+            apply_decimation(ms, params)
+        elif 'taubin' in script_basename.lower() or 'Taubin' in (filter_name or ''):
+            apply_taubin_smoothing(ms, params)
+        else:
+            print(f"Warning: Unknown filter script {script_basename}, copying input to output", file=sys.stderr)
+
+    # Save output mesh (use ASCII format for STL to allow combining with sed)
+    if args.output.lower().endswith('.stl'):
+        ms.save_current_mesh(args.output, binary=False)
+    else:
+        ms.save_current_mesh(args.output)
+    print(f"Saved mesh to {args.output}", file=sys.stderr)
+    return 0
+
+if __name__ == '__main__':
+    sys.exit(main())
+PYMESH
+    chmod +x /opt/mri2print/bin/pymeshlab-filter
+
+    # Create meshlabserver-compatible wrapper (for backwards compatibility)
+    cat > /opt/mri2print/bin/meshlabserver-wrapper << 'MSH'
+#!/usr/bin/env bash
+# Wrapper that redirects meshlabserver calls to pymeshlab-filter
+exec /opt/mri2print/bin/pymeshlab-filter "$@"
+MSH
+    chmod +x /opt/mri2print/bin/meshlabserver-wrapper
+
+    # =========================================================================
+    # Build and install meshgeometry
+    # =========================================================================
+    echo "Building meshgeometry..."
+    cd /opt
+    git clone --depth 1 https://github.com/r03ert0/meshgeometry.git
+    cd meshgeometry
+    
+    # Build meshgeometry
+    make || {
+        # If make fails, try manual compilation and link zlib and OpenGL/GLUT
+        gcc -O3 -o meshgeometry_linux meshgeometry.c -lm -lz -lGL -lGLU -lglut
+    }
+    
+    # Install to standard location
+    mkdir -p /opt/meshgeometry/bin
+    cp meshgeometry_linux /opt/meshgeometry/bin/ 2>/dev/null || \
+    cp meshgeometry /opt/meshgeometry/bin/meshgeometry_linux 2>/dev/null || \
+    echo "Warning: meshgeometry binary not found after build"
+    
+    chmod +x /opt/meshgeometry/bin/meshgeometry_linux 2>/dev/null
+    
+    # Clean up source
+    cd /opt
+    rm -rf /opt/meshgeometry/.git /opt/meshgeometry/*.c /opt/meshgeometry/*.h /opt/meshgeometry/Makefile
+    
+    # Verify meshgeometry installation
+    if [ -x "/opt/meshgeometry/bin/meshgeometry_linux" ]; then
+        echo "meshgeometry installed successfully"
+    else
+        echo "Warning: meshgeometry may not be properly installed"
+    fi
+
+    # =========================================================================
+    # vcglib/tridecimator is intentionally NOT built here
+    # =========================================================================
+    # Building vcglib/tridecimator inside the recipe is fragile across
+    # build environments and often fails (missing qmake targets or platform
+    # differences). We intentionally omit building it. If you need
+    # tridecimator, provide a prebuilt binary at
+    # /opt/vcglib/apps/tridecimator/tridecimator (via %files) or
+    # bind-mount it at runtime. The mri2print script will fall back to
+    # meshlabserver-based decimation when tridecimator is not present.
+    
+    # Verify tridecimator installation
+    if [ -x "/opt/vcglib/apps/tridecimator/tridecimator" ]; then
+        echo "tridecimator installed successfully"
+    else
+        echo "Warning: tridecimator may not be properly installed"
+    fi
+
+    # =========================================================================
+    # Configure mri2print
+    # =========================================================================
+    echo "Configuring mri2print..."
+    
+    # Make scripts executable
+    chmod +x /opt/mri2print/bin/mri2print
+    
+    # Create wrapper script with container-specific paths
+    cat > /opt/mri2print/bin/mri2print-container << 'WRAPPER_EOF'
+#!/usr/bin/env bash
+# Wrapper script for running mri2print inside the container
+# FreeSurfer and FSL are included in this container.
+# Note: You must bind-mount your FreeSurfer license file:
+#   apptainer run -B /path/to/license.txt:/opt/freesurfer/license.txt ...
+
+# Set up FSL
+export FSLDIR=/opt/fsl
+if [ -f "${FSLDIR}/etc/fslconf/fsl.sh" ]; then
+    source "${FSLDIR}/etc/fslconf/fsl.sh" 2>/dev/null || true
+fi
+export PATH=$FSLDIR/bin:$PATH
+
+# Set up FreeSurfer
+export FREESURFER_HOME=/opt/freesurfer
+export SUBJECTS_DIR=/opt/freesurfer/subjects
+export FS_LICENSE=/opt/freesurfer/license.txt
+export PATH=$FREESURFER_HOME/bin:$PATH
+
+# Check for FreeSurfer license
+if [ ! -s "${FS_LICENSE}" ] || grep -q "Placeholder" "${FS_LICENSE}" 2>/dev/null; then
+    echo "ERROR: FreeSurfer license file not found or invalid." >&2
+    echo "Please bind-mount your license file:" >&2
+    echo "  apptainer run -B /path/to/license.txt:/opt/freesurfer/license.txt mri2print.sif ..." >&2
+    exit 1
+fi
+
+exec /opt/mri2print/bin/mri2print \
+    --meshgeometry /opt/meshgeometry/bin/meshgeometry_linux \
+    --tridecimator /opt/vcglib/apps/tridecimator/tridecimator \
+    --meshlabserver /opt/mri2print/bin/meshlabserver-wrapper \
+    "$@"
+WRAPPER_EOF
+    chmod +x /opt/mri2print/bin/mri2print-container
+
+    # =========================================================================
+    # Final cleanup
+    # =========================================================================
+    echo "Cleaning up..."
+    apt-get clean
+    rm -rf /var/lib/apt/lists/*
+    
+    echo "Build complete!"
+
+%runscript
+    # Source FreeSurfer setup (included in container)
+    if [ -f "${FREESURFER_HOME}/SetUpFreeSurfer.sh" ]; then
+        source "${FREESURFER_HOME}/SetUpFreeSurfer.sh" 2>/dev/null || true
+    fi
+
+    # Source FSL setup (included in container)
+    if [ -f "${FSLDIR}/etc/fslconf/fsl.sh" ]; then
+        source "${FSLDIR}/etc/fslconf/fsl.sh" 2>/dev/null || true
+    fi
+
+    # Run mri2print with container paths
+    exec /opt/mri2print/bin/mri2print-container "$@"
+
+%test
+    echo "Testing mri2print container..."
+
+    # Test mri2print
+    /opt/mri2print/bin/mri2print --version || exit 1
+
+    # Test FreeSurfer installation
+    echo "Testing FreeSurfer installation..."
+    export FREESURFER_HOME=/opt/freesurfer
+    export PATH=$FREESURFER_HOME/bin:$PATH
+    if [ -x /opt/freesurfer/bin/mri_convert ]; then
+        echo "FreeSurfer mri_convert OK"
+    else
+        echo "ERROR: FreeSurfer mri_convert not found"
+        exit 1
+    fi
+    if [ -x /opt/freesurfer/bin/mri_binarize ]; then
+        echo "FreeSurfer mri_binarize OK"
+    else
+        echo "ERROR: FreeSurfer mri_binarize not found"
+        exit 1
+    fi
+
+    # Test FSL installation
+    echo "Testing FSL installation..."
+    export FSLDIR=/opt/fsl
+    . ${FSLDIR}/etc/fslconf/fsl.sh 2>/dev/null || true
+    export PATH=$FSLDIR/bin:$PATH
+    if command -v fslmaths &>/dev/null; then
+        echo "FSL fslmaths OK ($(which fslmaths))"
+    else
+        echo "ERROR: FSL fslmaths not found"
+        exit 1
+    fi
+
+    echo "Note: FreeSurfer license file must be bind-mounted at runtime"
+    echo "  apptainer run -B /path/to/license.txt:/opt/freesurfer/license.txt mri2print.sif ..."
+
+    # Test pymeshlab
+    /usr/bin/python3 -c "import pymeshlab; ms = pymeshlab.MeshSet(); print('pymeshlab OK')" || echo "Warning: pymeshlab test failed"
+
+    # Test pymeshlab-filter wrapper
+    /opt/mri2print/bin/pymeshlab-filter --help 2>&1 | head -1 || echo "Warning: pymeshlab-filter test failed"
+
+    # Test meshgeometry
+    if [ -x /opt/meshgeometry/bin/meshgeometry_linux ]; then
+        echo "meshgeometry OK"
+    else
+        echo "Warning: meshgeometry not found"
+    fi
+
+    # Test tridecimator (optional)
+    if [ -x /opt/vcglib/apps/tridecimator/tridecimator ]; then
+        echo "tridecimator OK"
+    else
+        echo "Note: tridecimator not installed (optional, pymeshlab will be used for decimation)"
+    fi
+
+    echo "Container tests complete!"

@@ -1,8 +1,0 @@
-<!DOCTYPE FilterScript>
-<FilterScript>
- <filter name="ScaleDependent Laplacian Smooth">
-  <Param name="stepSmoothNum" type="RichInt" tooltip="The number of times that the whole algorithm (normal smoothing + vertex fitting) is iterated." value="14" description="Smoothing steps"/>
-  <Param name="delta" max="12.4812" min="0" type="RichAbsPerc" tooltip="" value="0.12481" description="delta"/>
-  <Param name="Selected" type="RichBool" tooltip="If checked the filter is performed only on the selected faces" value="false" description="Affect only selected faces"/>
- </filter>
-</FilterScript>
