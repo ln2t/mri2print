@@ -58,6 +58,7 @@ DEPENDENCIES_VALIDATED=false
 KEEP_WORK_DIR=false
 SKIP_CORTEX=false
 SKIP_SUBCORTEX=false
+SKIP_PREVIEWS=false
 COMPRESS_OUTPUT=true
 DECIMATION_TARGET="${DEFAULT_DECIMATION_TARGET}"
 
@@ -116,6 +117,7 @@ ${BOLD}${CYAN}Mesh Processing Options${RESET}
     --decimation N          Target vertex count (default: ${DEFAULT_DECIMATION_TARGET}).
     --skip-cortex           Skip cortical surface processing.
     --skip-subcortex        Skip subcortical structure processing.
+    --skip-previews         Skip generation of PNG preview images.
     --no-compress           Do not gzip output STL files.
 
 ${BOLD}${CYAN}Surface Smoothing Options${RESET}
@@ -247,6 +249,7 @@ parse_args() {
             --subcortex-iterations) SUBCORTEX_ITERATIONS="$2"; shift 2 ;;
             --skip-cortex) SKIP_CORTEX=true; shift ;;
             --skip-subcortex) SKIP_SUBCORTEX=true; shift ;;
+            --skip-previews) SKIP_PREVIEWS=true; shift ;;
             --no-compress) COMPRESS_OUTPUT=false; shift ;;
             --keep-work) KEEP_WORK_DIR=true; shift ;;
             --log-file) LOG_FILE="$2"; shift 2 ;;
@@ -358,19 +361,25 @@ process_cortex() {
         log_debug "Decimating mesh (target: ${DECIMATION_TARGET} vertices)..."
         run_cmd "Decimate ${hemi} mesh" \
             "${TRIDECIMATOR}" "${work_prefix}.ply" "${work_prefix}.dec.ply" "${DECIMATION_TARGET}"
+    elif [[ "${DECIMATION_TARGET}" -gt 2147483647 ]]; then
+        # Sentinel/huge value means "no decimation". TargetFaceNum in the MLX
+        # filter is a 32-bit int, so writing values above INT32_MAX corrupts
+        # the filter (meshlabserver then silently emits an empty mesh).
+        log_debug "Decimation target exceeds meshlabserver's 32-bit limit; skipping decimation"
+        cp "${work_prefix}.ply" "${work_prefix}.dec.ply"
     else
         log_warn "tridecimator not available; attempting decimation with meshlabserver"
         # Create a temporary MLX based on the template and set TargetFaceNum
         local tmpl="${SCRIPT_DIR}/filters/decimate.mlx"
         local tmpmlx="${work_dir}/decimate_${hemi}.mlx"
         if [[ -f "${tmpl}" ]]; then
-            # Copy template and replace TargetFaceNum value
+            # Copy template and replace only the TargetFaceNum value
             cp "${tmpl}" "${tmpmlx}"
-            sed -i "s/value=\"[0-9]*\"/value=\"${DECIMATION_TARGET}\"/1" "${tmpmlx}" || true
+            sed -i "s/name=\"TargetFaceNum\" description=\"Target number of faces\" value=\"[0-9]*\"/name=\"TargetFaceNum\" description=\"Target number of faces\" value=\"${DECIMATION_TARGET}\"/" "${tmpmlx}" || true
             # Run meshlabserver to decimate
             if [[ -x "${MESHLABSERVER}" ]]; then
                 run_cmd "Meshlab decimate ${hemi}" \
-                    "${MESHLABSERVER}" -i "${work_prefix}.ply" -s "${tmpmlx}" -o "${work_prefix}.dec.ply" -om vc
+                    "${MESHLABSERVER}" -i "${work_prefix}.ply" -s "${tmpmlx}" -o "${work_prefix}.dec.ply" -m vc
             else
                 log_warn "meshlabserver not found; falling back to full-resolution mesh"
                 cp "${work_prefix}.ply" "${work_prefix}.dec.ply"
@@ -539,7 +548,11 @@ assemble_outputs() {
                 -o "${OUTPUT_DIR}/${subject}_desc-full.stl"
         outputs+=("${OUTPUT_DIR}/${subject}_desc-full.stl")
 
-        generate_full_model_views "${OUTPUT_DIR}/${subject}_desc-full.stl"
+        if [[ "${SKIP_PREVIEWS}" != true ]]; then
+            generate_full_model_views "${OUTPUT_DIR}/${subject}_desc-full.stl"
+        else
+            log_info "Skipping PNG preview generation (--skip-previews)"
+        fi
     fi
     
     # Compress outputs if requested
