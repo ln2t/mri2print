@@ -49,6 +49,12 @@ SUBCORTEX_FILTER="${SCRIPT_DIR}/filters/taubin.subcortex.mlx"
 SUBJECT_ID=""
 FREESURFER_DIR=""
 OUTPUT_DIR=""
+INPUT_DIR=""
+OUTPUT_ROOT=""
+PARTICIPANT_LABELS=()
+SESSION_LABEL=""
+OVERWRITE=false
+DEPENDENCIES_VALIDATED=false
 KEEP_WORK_DIR=false
 SKIP_CORTEX=false
 SKIP_SUBCORTEX=false
@@ -96,20 +102,15 @@ ${BOLD}Workflow:${RESET}
     5. Assemble STL derivatives and PNG previews
 
 ${BOLD}${CYAN}Usage${RESET}
-    ${SCRIPT_NAME} [OPTIONS] SUBJECT_ID
-    ${SCRIPT_NAME} --freesurfer-dir PATH [OPTIONS] SUBJECT_ID
+    ${SCRIPT_NAME} INPUT_DIR OUTPUT_DIR [OPTIONS]
 
 ${BOLD}${CYAN}Required Arguments${RESET}
-    SUBJECT_ID              Participant identifier, with or without the
-                            'sub-' prefix.
+    INPUT_DIR               FreeSurfer pre-computed data. Expected structure:
+                            INPUT_DIR/sub-*[_ses-*]
+    OUTPUT_DIR              Base output directory. Subject outputs are written
+                            to OUTPUT_DIR/sub-*[/ses-*].
 
-${BOLD}${CYAN}Input and Output Options${RESET}
-    -f, --freesurfer-dir PATH
-                            FreeSurfer subject directory.
-                            (default: \$DERIVATIVES/freesurfer/reconall/sub-<id>)
-    -o, --output-dir PATH   Output directory for STL derivatives.
-                            (default: \$DERIVATIVES/post-freesurfer/sub-<id>)
-    -d, --derivatives PATH  Base derivatives directory (default: ./derivatives).
+    Subjects and sessions are autodetected unless filters are provided.
 
 ${BOLD}${CYAN}Mesh Processing Options${RESET}
     --decimation N          Target vertex count (default: ${DEFAULT_DECIMATION_TARGET}).
@@ -137,6 +138,16 @@ ${BOLD}${CYAN}Tool Paths${RESET}
     --freesurfer-shim PATH  Shim used to invoke FreeSurfer commands.
 
 ${BOLD}${CYAN}General Options${RESET}
+    --participant-label ID1 [ID2 ...]
+                            Process only the selected participant labels.
+                            The 'sub-' prefix is optional. If omitted, process
+                            all autodetected participants.
+    --session SES           Process only this session. The 'ses-' prefix is
+                            optional. If omitted, process all detected sessions
+                            for each participant, or the participant itself
+                            when no sessions are present.
+    --overwrite             Reprocess existing subject/session output directories.
+                            Without this option, existing outputs are skipped.
     -v, --verbose           Increase verbosity; may be repeated.
     -q, --quiet             Suppress all output except errors.
     --keep-work             Keep intermediate working files.
@@ -148,21 +159,20 @@ ${BOLD}${GREEN}-----------------------------------------------------------------
 ${BOLD}Examples${RESET}
 ${BOLD}${GREEN}------------------------------------------------------------------------------${RESET}
 
-    ${YELLOW}# Process a participant with default paths${RESET}
-    ${SCRIPT_NAME} xavier
+    ${YELLOW}# Process all participants and detected sessions${RESET}
+    ${SCRIPT_NAME} /data/derivatives/freesurfer /data/derivatives/mri2print
 
-    ${YELLOW}# Use explicit BIDS derivative and output directories${RESET}
-    ${SCRIPT_NAME} \\
-        --freesurfer-dir /data/derivatives/freesurfer/sub-001 \\
-        --output-dir /data/derivatives/mri2print/sub-001 \\
-        001
+    ${YELLOW}# Process selected participants${RESET}
+    ${SCRIPT_NAME} /data/freesurfer /data/output \\
+        --participant-label 01 02
 
-    ${YELLOW}# Process cortex only and retain intermediate files${RESET}
-    ${SCRIPT_NAME} --skip-subcortex --keep-work -vv xavier
+    ${YELLOW}# Process one session and overwrite an existing output${RESET}
+    ${SCRIPT_NAME} /data/freesurfer /data/output \\
+        --session 01 --overwrite
 
-    ${YELLOW}# Apply a custom decimation target and smoothing parameters${RESET}
-    ${SCRIPT_NAME} --decimation 5000000 \\
-        --cortex-iterations 50 --subcortex-iterations 20 001
+    ${YELLOW}# Process cortex only with custom smoothing${RESET}
+    ${SCRIPT_NAME} /data/freesurfer /data/output \\
+        --skip-subcortex --cortex-iterations 50
 
 ${BOLD}${GREEN}------------------------------------------------------------------------------${RESET}
 ${BOLD}Output Derivatives${RESET}
@@ -210,138 +220,58 @@ version() {
 # CLI argument parsing
 # -----------------------------------------------------------------------------
 parse_args() {
-    local derivatives_dir=""
-    
+    local positional_args=()
+
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            -h|--help)
-                usage
-                exit 0
-                ;;
-            --version)
-                version
-                exit 0
-                ;;
-            -v|--verbose)
-                VERBOSITY=$((VERBOSITY + 1))
+            -h|--help) usage; exit 0 ;;
+            --version) version; exit 0 ;;
+            -v|--verbose) VERBOSITY=$((VERBOSITY + 1)); shift ;;
+            -q|--quiet) VERBOSITY=0; shift ;;
+            --participant-label)
                 shift
+                while [[ $# -gt 0 ]] && [[ "$1" != -* ]]; do
+                    PARTICIPANT_LABELS+=("${1#sub-}")
+                    shift
+                done
+                [[ ${#PARTICIPANT_LABELS[@]} -gt 0 ]] || die "--participant-label requires at least one participant ID"
                 ;;
-            -q|--quiet)
-                VERBOSITY=0
-                shift
-                ;;
-            -f|--freesurfer-dir)
-                FREESURFER_DIR="$2"
-                shift 2
-                ;;
-            -o|--output-dir)
-                OUTPUT_DIR="$2"
-                shift 2
-                ;;
-            -d|--derivatives)
-                derivatives_dir="$2"
-                shift 2
-                ;;
-            --decimation)
-                DECIMATION_TARGET="$2"
-                shift 2
-                ;;
-            --cortex-lambda)
-                CORTEX_LAMBDA="$2"
-                shift 2
-                ;;
-            --cortex-tau|--cortex-mu)
-                CORTEX_TAU="$2"
-                shift 2
-                ;;
-            --cortex-iterations)
-                CORTEX_ITERATIONS="$2"
-                shift 2
-                ;;
-            --subcortex-lambda)
-                SUBCORTEX_LAMBDA="$2"
-                shift 2
-                ;;
-            --subcortex-tau|--subcortex-mu)
-                SUBCORTEX_TAU="$2"
-                shift 2
-                ;;
-            --subcortex-iterations)
-                SUBCORTEX_ITERATIONS="$2"
-                shift 2
-                ;;
-            --skip-cortex)
-                SKIP_CORTEX=true
-                shift
-                ;;
-            --skip-subcortex)
-                SKIP_SUBCORTEX=true
-                shift
-                ;;
-            --no-compress)
-                COMPRESS_OUTPUT=false
-                shift
-                ;;
-            --keep-work)
-                KEEP_WORK_DIR=true
-                shift
-                ;;
-            --log-file)
-                LOG_FILE="$2"
-                shift 2
-                ;;
-            --meshgeometry)
-                MESHGEOMETRY="$2"
-                shift 2
-                ;;
-            --tridecimator)
-                TRIDECIMATOR="$2"
-                shift 2
-                ;;
-            --meshlabserver)
-                MESHLABSERVER="$2"
-                shift 2
-                ;;
-            --freesurfer-home)
-                DEFAULT_FREESURFER_HOME="$2"
-                shift 2
-                ;;
-            --freesurfer-shim)
-                FREESURFER_SHIM="$2"
-                shift 2
-                ;;
-            -*)
-                die "Unknown option: $1. Use --help for usage information."
-                ;;
-            *)
-                if [[ -z "${SUBJECT_ID}" ]]; then
-                    SUBJECT_ID="$1"
-                else
-                    die "Unexpected argument: $1. Use --help for usage information."
-                fi
-                shift
-                ;;
+            --session) SESSION_LABEL="${2#ses-}"; shift 2 ;;
+            --overwrite) OVERWRITE=true; shift ;;
+            --decimation) DECIMATION_TARGET="$2"; shift 2 ;;
+            --cortex-lambda) CORTEX_LAMBDA="$2"; shift 2 ;;
+            --cortex-tau|--cortex-mu) CORTEX_TAU="$2"; shift 2 ;;
+            --cortex-iterations) CORTEX_ITERATIONS="$2"; shift 2 ;;
+            --subcortex-lambda) SUBCORTEX_LAMBDA="$2"; shift 2 ;;
+            --subcortex-tau|--subcortex-mu) SUBCORTEX_TAU="$2"; shift 2 ;;
+            --subcortex-iterations) SUBCORTEX_ITERATIONS="$2"; shift 2 ;;
+            --skip-cortex) SKIP_CORTEX=true; shift ;;
+            --skip-subcortex) SKIP_SUBCORTEX=true; shift ;;
+            --no-compress) COMPRESS_OUTPUT=false; shift ;;
+            --keep-work) KEEP_WORK_DIR=true; shift ;;
+            --log-file) LOG_FILE="$2"; shift 2 ;;
+            --meshgeometry) MESHGEOMETRY="$2"; shift 2 ;;
+            --tridecimator) TRIDECIMATOR="$2"; shift 2 ;;
+            --meshlabserver) MESHLABSERVER="$2"; shift 2 ;;
+            --freesurfer-home) DEFAULT_FREESURFER_HOME="$2"; shift 2 ;;
+            --freesurfer-shim) FREESURFER_SHIM="$2"; shift 2 ;;
+            -*) die "Unknown option: $1. Use --help for usage information." ;;
+            *) positional_args+=("$1"); shift ;;
         esac
     done
-    
-    # Validate subject ID
-    if [[ -z "${SUBJECT_ID}" ]]; then
-        die "Subject ID is required. Use --help for usage information."
+
+    if [[ ${#positional_args[@]} -gt 2 ]]; then
+        die "Expected INPUT_DIR OUTPUT_DIR followed by options. Use --help for usage information."
     fi
-    SUBJECT_ID=$(validate_subject_id "${SUBJECT_ID}")
-    
-    # Set default paths if not specified
-    derivatives_dir="${derivatives_dir:-./derivatives}"
-    
-    if [[ -z "${FREESURFER_DIR}" ]]; then
-        FREESURFER_DIR="${derivatives_dir}/freesurfer/reconall/sub-${SUBJECT_ID}"
+    [[ ${#positional_args[@]} -ge 1 ]] && INPUT_DIR="${positional_args[0]}"
+    [[ ${#positional_args[@]} -eq 2 ]] && OUTPUT_ROOT="${positional_args[1]}"
+    if [[ -z "${INPUT_DIR}" ]] || [[ -z "${OUTPUT_ROOT}" ]]; then
+        die "INPUT_DIR and OUTPUT_DIR are required. Use --help for usage information."
     fi
-    
-    if [[ -z "${OUTPUT_DIR}" ]]; then
-        OUTPUT_DIR="${derivatives_dir}/post-freesurfer/sub-${SUBJECT_ID}"
-    fi
-    
-    # Initialize log file if specified
+    require_dir "${INPUT_DIR}" "Input directory"
+    FREESURFER_DIR=""
+    OUTPUT_DIR=""
+
     if [[ -n "${LOG_FILE}" ]]; then
         ensure_dir "$(dirname "${LOG_FILE}")"
         echo "# mri2print log - $(date)" > "${LOG_FILE}"
@@ -675,89 +605,168 @@ cleanup() {
 }
 
 # -----------------------------------------------------------------------------
-# Main execution
+# Dataset discovery and execution
 # -----------------------------------------------------------------------------
-main() {
+participant_selected() {
+    local subject="$1"
+    local selected
+
+    if [[ ${#PARTICIPANT_LABELS[@]} -eq 0 ]]; then
+        return 0
+    fi
+    for selected in "${PARTICIPANT_LABELS[@]}"; do
+        if [[ "${selected}" == "${subject}" ]]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+session_selected() {
+    local session="$1"
+    [[ -z "${SESSION_LABEL}" ]] || [[ "${SESSION_LABEL}" == "${session}" ]]
+}
+
+run_subject_session() {
+    local subject_dir="$1"
+    local subject="$2"
+    local session="$3"
+    local work_dir
     local start_time
+    local end_time
+    local duration
+    local minutes
+    local seconds
+
+    if ! participant_selected "${subject}" || ! session_selected "${session}"; then
+        return 0
+    fi
+
+    SUBJECT_ID="${subject}"
+    FREESURFER_DIR="${subject_dir}"
+    OUTPUT_DIR="${OUTPUT_ROOT}/sub-${subject}"
+    if [[ -n "${session}" ]]; then
+        OUTPUT_DIR+="/ses-${session}"
+    fi
+
+    if [[ -e "${OUTPUT_DIR}" ]] && [[ "${OVERWRITE}" != true ]]; then
+        log_info "Skipping sub-${subject}${session:+/ses-${session}}: output directory exists (${OUTPUT_DIR})"
+        return 0
+    fi
+
+    if [[ "${DEPENDENCIES_VALIDATED}" != true ]]; then
+        validate_dependencies
+        DEPENDENCIES_VALIDATED=true
+    fi
+
     start_time=$(date +%s)
-    
-    # Parse command line arguments
-    parse_args "$@"
-    
-    # Print header
     log_info "${BOLD}mri2print${RESET} v${VERSION}"
-    log_info "Subject: ${SUBJECT_ID}"
+    log_info "Subject: sub-${subject}${session:+, session: ses-${session}}"
     log_info "FreeSurfer directory: ${FREESURFER_DIR}"
     log_info "Output directory: ${OUTPUT_DIR}"
-    
-    # Validate everything
-    validate_dependencies
-    validate_inputs
-    
-    # Create work directory
-    local work_dir="${OUTPUT_DIR}/work"
-    clean_dir "${work_dir}"
 
-    # Build runtime smoothing filters from CLI parameters
+    validate_inputs
+
+    if [[ "${OVERWRITE}" == true ]] && [[ -e "${OUTPUT_DIR}" ]]; then
+        rm -rf "${OUTPUT_DIR}"
+    fi
+    work_dir="${OUTPUT_DIR}/work"
+    clean_dir "${work_dir}"
     generate_runtime_filters "${work_dir}"
-    
-    # Calculate total steps
+
     local total_steps=2
     [[ "${SKIP_CORTEX}" != true ]] && total_steps=$((total_steps + 2))
     [[ "${SKIP_SUBCORTEX}" != true ]] && total_steps=$((total_steps + 1))
     local current_step=0
-    
-    # Process cortex
+
     if [[ "${SKIP_CORTEX}" != true ]]; then
         current_step=$((current_step + 1))
         log_step ${current_step} ${total_steps} "Processing left hemisphere cortex"
         process_cortex "lh" "${work_dir}"
-        
+
         current_step=$((current_step + 1))
         log_step ${current_step} ${total_steps} "Processing right hemisphere cortex"
         process_cortex "rh" "${work_dir}"
     fi
-    
-    # Process subcortex
+
     if [[ "${SKIP_SUBCORTEX}" != true ]]; then
         current_step=$((current_step + 1))
         log_step ${current_step} ${total_steps} "Processing subcortical structures"
         process_subcortex "${work_dir}"
     fi
-    
-    # Assemble outputs
+
     current_step=$((current_step + 1))
     log_step ${current_step} ${total_steps} "Assembling output files"
     assemble_outputs "${work_dir}"
-    
-    # Cleanup
+
     current_step=$((current_step + 1))
     log_step ${current_step} ${total_steps} "Cleanup"
     cleanup "${work_dir}"
-    
-    # Print summary
-    local end_time
+
     end_time=$(date +%s)
-    local duration=$((end_time - start_time))
-    local minutes=$((duration / 60))
-    local seconds=$((duration % 60))
-    
+    duration=$((end_time - start_time))
+    minutes=$((duration / 60))
+    seconds=$((duration % 60))
     log_success "Processing complete!"
     log_info "Duration: ${minutes}m ${seconds}s"
     log_info "Output directory: ${OUTPUT_DIR}"
-    
-    if [[ "${COMPRESS_OUTPUT}" == true ]]; then
-        log_info "Output files (gzipped):"
-    else
-        log_info "Output files:"
+}
+
+discover_and_run() {
+    local subject_dir
+    local subject_name
+    local subject
+    local session
+    local session_dir
+    local session_name
+    local found=false
+
+    while IFS= read -r -d '' subject_dir; do
+        subject_name=$(basename "${subject_dir}")
+        if [[ "${subject_name}" =~ ^sub-(.+)_ses-(.+)$ ]]; then
+            found=true
+            run_subject_session "${subject_dir}" "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"
+            continue
+        fi
+        if [[ ! "${subject_name}" =~ ^sub-(.+)$ ]]; then
+            continue
+        fi
+
+        subject="${BASH_REMATCH[1]}"
+        session_name=""
+        while IFS= read -r -d '' session_dir; do
+            found=true
+            session_name=$(basename "${session_dir}")
+            session="${session_name#ses-}"
+            run_subject_session "${session_dir}" "${subject}" "${session}"
+        done < <(find "${subject_dir}" -mindepth 1 -maxdepth 1 -type d -name 'ses-*' -print0 | sort -z)
+
+        if [[ -z "${session_name}" ]]; then
+            found=true
+            run_subject_session "${subject_dir}" "${subject}" ""
+        fi
+    done < <(find "${INPUT_DIR}" -mindepth 1 -maxdepth 1 -type d -name 'sub-*' -print0 | sort -z)
+
+    if [[ "${found}" != true ]]; then
+        die "No subject directories found in ${INPUT_DIR}"
     fi
-    
-    local ext=""
-    [[ "${COMPRESS_OUTPUT}" == true ]] && ext=".gz"
-    
-    ls -lh "${OUTPUT_DIR}"/*"${ext}" 2>/dev/null | while read -r line; do
-        log_info "  ${line}"
-    done
+}
+
+# -----------------------------------------------------------------------------
+# Main execution
+# -----------------------------------------------------------------------------
+main() {
+    local start_time
+    start_time=$(date +%s)
+
+    parse_args "$@"
+
+    discover_and_run
+
+    local end_time
+    end_time=$(date +%s)
+    local duration=$((end_time - start_time))
+    log_info "Batch complete in $((duration / 60))m $((duration % 60))s"
 }
 
 # Run main function

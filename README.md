@@ -137,19 +137,35 @@ export PATH="/path/to/mri2print/bin:$PATH"
 ### Basic Usage
 
 ```bash
-mri2print <subject_id>
+mri2print /path/to/freesurfer /path/to/output
 
-# Or with explicit paths
-mri2print -f /path/to/freesurfer/sub-01 -o /path/to/output 01
+# Process selected participants and one session
+mri2print /path/to/freesurfer /path/to/output \
+  --participant-label 01 02 --session 01
 ```
+
+`INPUT_DIR` contains pre-computed FreeSurfer data. Subjects may be stored as
+`INPUT_DIR/sub-*` or `INPUT_DIR/sub-*_ses-*`; nested sessions are also accepted
+as `INPUT_DIR/sub-*/ses-*`. Results are written to
+`OUTPUT_DIR/sub-*[/ses-*]`.
+
+When `--participant-label` is omitted, all subjects are autodetected. When
+`--session` is omitted, all sessions are processed for each subject; subjects
+without sessions are processed directly. Existing subject/session output
+directories are skipped unless `--overwrite` is specified.
 
 ### Command Line Options
 
 ```
 INPUT/OUTPUT OPTIONS:
-  -f, --freesurfer-dir <path>   Path to FreeSurfer subject directory
-  -o, --output-dir <path>       Output directory for STL files
-  -d, --derivatives <path>      Base derivatives directory (default: ./derivatives)
+  INPUT_DIR                     FreeSurfer pre-computed data directory
+  OUTPUT_DIR                    Base output directory
+
+DATASET FILTERS:
+  --participant-label ID1 [ID2 ...]
+                                Process only selected participants
+  --session SES                 Process only this session
+  --overwrite                   Reprocess existing subject/session outputs
 
 PROCESSING OPTIONS:
   --decimation <n>              Target face count for mesh decimation
@@ -187,34 +203,35 @@ GENERAL OPTIONS:
 ### Examples
 
 ```bash
-# Basic processing
-mri2print xavier
+# Process all autodetected subjects and sessions
+mri2print /data/freesurfer /data/output
 
-# Custom input/output directories
-mri2print -f /data/freesurfer/sub-001 -o /data/output 001
+# Process selected participants
+mri2print /data/freesurfer /data/output --participant-label 001 002
+
+# Process one session and overwrite its output
+mri2print /data/freesurfer /data/output --session 01 --overwrite
 
 # Process only cortex (faster)
-mri2print --skip-subcortex xavier
+mri2print /data/freesurfer /data/output --skip-subcortex
 
 # With mesh decimation (reduce polygon count)
-mri2print --decimation 100000 xavier
+mri2print /data/freesurfer /data/output --decimation 100000
 
 # Verbose output with log file
-mri2print -vv --log-file processing.log xavier
+mri2print /data/freesurfer /data/output -vv --log-file processing.log
 
 # Keep intermediate files for debugging
-mri2print --keep-work -vvv xavier
+mri2print /data/freesurfer /data/output --keep-work -vvv
 
 # Custom smoothing: less smoothing for more cortical detail
-mri2print --cortex-iterations 30 --cortex-mu -0.55 xavier
+mri2print /data/freesurfer /data/output --cortex-iterations 30 --cortex-mu -0.55
 
 # Custom smoothing: more smoothing for smoother print
-mri2print --cortex-iterations 100 --subcortex-iterations 20 xavier
+mri2print /data/freesurfer /data/output --cortex-iterations 100 --subcortex-iterations 20
 
 # Batch processing
-for subj in xavier antonin marie; do
-    mri2print -v "$subj"
-done
+mri2print /data/freesurfer /data/output --participant-label xavier antonin marie
 ```
 
 ---
