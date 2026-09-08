@@ -37,26 +37,11 @@ DEFAULT_MESHGEOMETRY="/opt/meshgeometry/meshgeometry_linux"
 DEFAULT_TRIDECIMATOR="/opt/vcglib/apps/tridecimator/tridecimator"
 DEFAULT_MESHLABSERVER="/usr/bin/meshlabserver"
 DEFAULT_DECIMATION_TARGET="10000000000"
+RENDERER_SCRIPT="${SCRIPT_DIR}/render_stl_views.py"
 
 # MeshLab filter scripts (relative to script directory)
 CORTEX_FILTER="${SCRIPT_DIR}/filters/taubin.cortex.mlx"
 SUBCORTEX_FILTER="${SCRIPT_DIR}/filters/taubin.subcortex.mlx"
-
-# Default Taubin smoothing parameters
-DEFAULT_CORTEX_LAMBDA="0.6"
-DEFAULT_CORTEX_MU="-0.6"
-DEFAULT_CORTEX_ITERATIONS="70"
-DEFAULT_SUBCORTEX_LAMBDA="0.6"
-DEFAULT_SUBCORTEX_MU="-0.53"
-DEFAULT_SUBCORTEX_ITERATIONS="10"
-
-# Custom Taubin parameters (empty means use defaults from MLX files)
-CUSTOM_CORTEX_LAMBDA=""
-CUSTOM_CORTEX_MU=""
-CUSTOM_CORTEX_ITERATIONS=""
-CUSTOM_SUBCORTEX_LAMBDA=""
-CUSTOM_SUBCORTEX_MU=""
-CUSTOM_SUBCORTEX_ITERATIONS=""
 
 # -----------------------------------------------------------------------------
 # Global variables (set by CLI parsing)
@@ -69,7 +54,19 @@ SKIP_CORTEX=false
 SKIP_SUBCORTEX=false
 COMPRESS_OUTPUT=true
 DECIMATION_TARGET="${DEFAULT_DECIMATION_TARGET}"
-ORIGINAL_CMD_LINE=""
+
+# Smoothing parameters (Taubin)
+CORTEX_LAMBDA="0.8"
+CORTEX_TAU="-0.9"
+CORTEX_ITERATIONS="100"
+
+SUBCORTEX_LAMBDA="0.6"
+SUBCORTEX_TAU="-0.53"
+SUBCORTEX_ITERATIONS="10"
+
+# Runtime filter files (generated in work dir)
+ACTIVE_CORTEX_FILTER="${CORTEX_FILTER}"
+ACTIVE_SUBCORTEX_FILTER="${SUBCORTEX_FILTER}"
 
 # Tool paths (can be overridden)
 MESHGEOMETRY="${DEFAULT_MESHGEOMETRY}"
@@ -81,99 +78,97 @@ MESHLABSERVER="${DEFAULT_MESHLABSERVER}"
 # -----------------------------------------------------------------------------
 usage() {
     cat << EOF
-${BOLD}mri2print${RESET} - Convert FreeSurfer brain reconstruction to 3D-printable STL
+${BOLD}${GREEN}+------------------------------------------------------------------------------+${RESET}
+${BOLD}${GREEN}|                         MRI2PRINT v${VERSION}                              |${RESET}
+${BOLD}${GREEN}|              BIDS-based FreeSurfer surface conversion                      |${RESET}
+${BOLD}${GREEN}+------------------------------------------------------------------------------+${RESET}
 
-${BOLD}USAGE${RESET}
-    ${SCRIPT_NAME} [OPTIONS] <subject_id>
-    ${SCRIPT_NAME} --freesurfer-dir <path> [OPTIONS] <subject_id>
+${BOLD}Description:${RESET}
+    Convert a participant's FreeSurfer recon-all output into 3D-printable STL
+    meshes. The workflow processes cortical surfaces and subcortical structures,
+    applies Taubin smoothing, and writes BIDS-style derivative filenames.
 
-${BOLD}DESCRIPTION${RESET}
-    This tool converts FreeSurfer recon-all output into 3D-printable STL mesh
-    files. It processes both cortical surfaces and subcortical structures,
-    applies smoothing filters, and generates various output combinations.
+${BOLD}Workflow:${RESET}
+    1. Discover the participant's FreeSurfer derivatives
+    2. Validate the required MRI volumes and surfaces
+    3. Convert and decimate mesh data
+    4. Apply cortex and subcortex smoothing filters
+    5. Assemble STL derivatives and PNG previews
 
-${BOLD}ARGUMENTS${RESET}
-    subject_id              Subject identifier (with or without 'sub-' prefix)
+${BOLD}${CYAN}Usage${RESET}
+    ${SCRIPT_NAME} [OPTIONS] SUBJECT_ID
+    ${SCRIPT_NAME} --freesurfer-dir PATH [OPTIONS] SUBJECT_ID
 
-${BOLD}OPTIONS${RESET}
-    ${BOLD}Input/Output${RESET}
-    -f, --freesurfer-dir <path>
-                            Path to FreeSurfer subject directory
+${BOLD}${CYAN}Required Arguments${RESET}
+    SUBJECT_ID              Participant identifier, with or without the
+                            'sub-' prefix.
+
+${BOLD}${CYAN}Input and Output Options${RESET}
+    -f, --freesurfer-dir PATH
+                            FreeSurfer subject directory.
                             (default: \$DERIVATIVES/freesurfer/reconall/sub-<id>)
-    -o, --output-dir <path>
-                            Output directory for STL files
+    -o, --output-dir PATH   Output directory for STL derivatives.
                             (default: \$DERIVATIVES/post-freesurfer/sub-<id>)
-    -d, --derivatives <path>
-                            Base derivatives directory
-                            (default: ./derivatives)
+    -d, --derivatives PATH  Base derivatives directory (default: ./derivatives).
 
-    ${BOLD}Processing${RESET}
-    --decimation <n>        Target vertex count for mesh decimation
-                            (default: ${DEFAULT_DECIMATION_TARGET})
-    --skip-cortex           Skip cortical surface processing
-    --skip-subcortex        Skip subcortical structure processing
-    --no-compress           Don't gzip the output STL files
+${BOLD}${CYAN}Mesh Processing Options${RESET}
+    --decimation N          Target vertex count (default: ${DEFAULT_DECIMATION_TARGET}).
+    --skip-cortex           Skip cortical surface processing.
+    --skip-subcortex        Skip subcortical structure processing.
+    --no-compress           Do not gzip output STL files.
 
-    ${BOLD}Cortex Smoothing (Taubin filter)${RESET}
-    --cortex-lambda <f>     Lambda parameter for cortex smoothing (default: ${DEFAULT_CORTEX_LAMBDA})
-                            Controls smoothing strength (positive = shrink)
-    --cortex-mu <f>         Mu parameter for cortex smoothing (default: ${DEFAULT_CORTEX_MU})
-                            Controls inflation (negative = expand)
-    --cortex-iterations <n> Number of smoothing iterations for cortex (default: ${DEFAULT_CORTEX_ITERATIONS})
-                            Higher = smoother but may lose cortical detail
+${BOLD}${CYAN}Surface Smoothing Options${RESET}
+    --cortex-lambda F       Cortex lambda (default: ${CORTEX_LAMBDA}).
+    --cortex-tau F          Cortex tau (default: ${CORTEX_TAU}).
+    --cortex-mu F           Alias for --cortex-tau.
+    --cortex-iterations N   Cortex smoothing iterations (default: ${CORTEX_ITERATIONS}).
+    --subcortex-lambda F    Subcortex lambda (default: ${SUBCORTEX_LAMBDA}).
+    --subcortex-tau F       Subcortex tau (default: ${SUBCORTEX_TAU}).
+    --subcortex-mu F        Alias for --subcortex-tau.
+    --subcortex-iterations N
+                            Subcortex smoothing iterations (default: ${SUBCORTEX_ITERATIONS}).
 
-    ${BOLD}Subcortex Smoothing (Taubin filter)${RESET}
-    --subcortex-lambda <f>  Lambda parameter for subcortex smoothing (default: ${DEFAULT_SUBCORTEX_LAMBDA})
-    --subcortex-mu <f>      Mu parameter for subcortex smoothing (default: ${DEFAULT_SUBCORTEX_MU})
-    --subcortex-iterations <n>
-                            Number of smoothing iterations for subcortex (default: ${DEFAULT_SUBCORTEX_ITERATIONS})
-
-    ${BOLD}Tool Paths${RESET}
-    --meshgeometry <path>   Path to meshgeometry executable
-                            (default: ${DEFAULT_MESHGEOMETRY})
-    --tridecimator <path>   Path to tridecimator executable
-                            (default: ${DEFAULT_TRIDECIMATOR})
-    --meshlabserver <path>  Path to meshlabserver executable
-                            (default: ${DEFAULT_MESHLABSERVER})
-    --freesurfer-home <path>
-                            FreeSurfer installation directory
+${BOLD}${CYAN}Tool Paths${RESET}
+    --meshgeometry PATH     Path to meshgeometry (default: ${DEFAULT_MESHGEOMETRY}).
+    --tridecimator PATH     Path to tridecimator (default: ${DEFAULT_TRIDECIMATOR}).
+    --meshlabserver PATH    Path to meshlabserver (default: ${DEFAULT_MESHLABSERVER}).
+    --freesurfer-home PATH  FreeSurfer installation directory.
                             (default: \$FREESURFER_HOME or ${DEFAULT_FREESURFER_HOME})
-    --freesurfer-shim <path>
-                            Path to a shim executable that can invoke FreeSurfer
-                            commands (e.g. a small wrapper that calls a SIF via apptainer)
+    --freesurfer-shim PATH  Shim used to invoke FreeSurfer commands.
 
-    ${BOLD}General${RESET}
-    -v, --verbose           Increase verbosity (can be used multiple times)
-    -q, --quiet             Suppress all output except errors
-    --keep-work             Keep intermediate working files
-    --log-file <path>       Write logs to file
-    -h, --help              Show this help message
-    --version               Show version information
+${BOLD}${CYAN}General Options${RESET}
+    -v, --verbose           Increase verbosity; may be repeated.
+    -q, --quiet             Suppress all output except errors.
+    --keep-work             Keep intermediate working files.
+    --log-file PATH         Write logs to a file.
+    -h, --help              Show this help message and exit.
+    --version               Show version information and exit.
 
-${BOLD}EXAMPLES${RESET}
-    # Basic usage with default paths
+${BOLD}${GREEN}------------------------------------------------------------------------------${RESET}
+${BOLD}Examples${RESET}
+${BOLD}${GREEN}------------------------------------------------------------------------------${RESET}
+
+    ${YELLOW}# Process a participant with default paths${RESET}
     ${SCRIPT_NAME} xavier
 
-    # Specify FreeSurfer directory explicitly
-    ${SCRIPT_NAME} -f /data/freesurfer/sub-xavier xavier
-
-    # Custom output directory with verbose output
-    ${SCRIPT_NAME} -v -o /tmp/brain_models xavier
-
-    # Process only cortex, keep working files for debugging
-    ${SCRIPT_NAME} --skip-subcortex --keep-work -vv xavier
-
-    # Full custom configuration
+    ${YELLOW}# Use explicit BIDS derivative and output directories${RESET}
     ${SCRIPT_NAME} \\
-        --freesurfer-dir /data/fs/sub-001 \\
-        --output-dir /output/models \\
-        --decimation 5000000 \\
-        --log-file /logs/mri2print.log \\
-        -v \\
+        --freesurfer-dir /data/derivatives/freesurfer/sub-001 \\
+        --output-dir /data/derivatives/mri2print/sub-001 \\
         001
 
-${BOLD}OUTPUT FILES${RESET}
-    The following STL files are generated in the output directory:
+    ${YELLOW}# Process cortex only and retain intermediate files${RESET}
+    ${SCRIPT_NAME} --skip-subcortex --keep-work -vv xavier
+
+    ${YELLOW}# Apply a custom decimation target and smoothing parameters${RESET}
+    ${SCRIPT_NAME} --decimation 5000000 \\
+        --cortex-iterations 50 --subcortex-iterations 20 001
+
+${BOLD}${GREEN}------------------------------------------------------------------------------${RESET}
+${BOLD}Output Derivatives${RESET}
+${BOLD}${GREEN}------------------------------------------------------------------------------${RESET}
+
+    STL files are generated with BIDS-style names in the output directory:
 
     sub-<id>_desc-full.stl              Complete brain (cortex + subcortical)
     sub-<id>_desc-cortex.stl            Both hemispheres cortex
@@ -185,14 +180,23 @@ ${BOLD}OUTPUT FILES${RESET}
     sub-<id>_desc-subcortical_lh.stl    Left subcortical structures
     sub-<id>_desc-subcortical_rh.stl    Right subcortical structures
 
-${BOLD}REQUIRED INPUT${RESET}
+    The following PNG preview files are also generated from sub-<id>_desc-full.stl:
+
+    sub-<id>_desc-full_sagittal.png
+    sub-<id>_desc-full_coronal.png
+    sub-<id>_desc-full_axial.png
+
+    Each preview includes overlaid smoothing parameters for cortex and
+    subcortex (lambda, tau, iterations).
+
+${BOLD}Required Input${RESET}
     FreeSurfer subject directory must contain:
     - mri/aseg.mgz          Subcortical segmentation
     - mri/norm.mgz          Normalized T1 image
     - surf/lh.pial          Left hemisphere pial surface
     - surf/rh.pial          Right hemisphere pial surface
 
-${BOLD}SEE ALSO${RESET}
+${BOLD}More Information${RESET}
     Project: https://github.com/arovai/mri2print
     Reference: Madan (2015) - Creating 3D visualizations of MRI data
 EOF
@@ -200,18 +204,6 @@ EOF
 
 version() {
     echo "${SCRIPT_NAME} version ${VERSION}"
-    echo ""
-    echo "Project: https://github.com/arovai/mri2print"
-    echo "License: MIT"
-
-    # Show git info if available
-    if git rev-parse --git-dir > /dev/null 2>&1; then
-        local git_hash
-        git_hash=$(git rev-parse --short HEAD 2>/dev/null || echo "unknown")
-        local git_branch
-        git_branch=$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo "unknown")
-        echo "Git: ${git_branch} (${git_hash})"
-    fi
 }
 
 # -----------------------------------------------------------------------------
@@ -254,6 +246,30 @@ parse_args() {
                 DECIMATION_TARGET="$2"
                 shift 2
                 ;;
+            --cortex-lambda)
+                CORTEX_LAMBDA="$2"
+                shift 2
+                ;;
+            --cortex-tau|--cortex-mu)
+                CORTEX_TAU="$2"
+                shift 2
+                ;;
+            --cortex-iterations)
+                CORTEX_ITERATIONS="$2"
+                shift 2
+                ;;
+            --subcortex-lambda)
+                SUBCORTEX_LAMBDA="$2"
+                shift 2
+                ;;
+            --subcortex-tau|--subcortex-mu)
+                SUBCORTEX_TAU="$2"
+                shift 2
+                ;;
+            --subcortex-iterations)
+                SUBCORTEX_ITERATIONS="$2"
+                shift 2
+                ;;
             --skip-cortex)
                 SKIP_CORTEX=true
                 shift
@@ -292,30 +308,6 @@ parse_args() {
                 ;;
             --freesurfer-shim)
                 FREESURFER_SHIM="$2"
-                shift 2
-                ;;
-            --cortex-lambda)
-                CUSTOM_CORTEX_LAMBDA="$2"
-                shift 2
-                ;;
-            --cortex-mu)
-                CUSTOM_CORTEX_MU="$2"
-                shift 2
-                ;;
-            --cortex-iterations)
-                CUSTOM_CORTEX_ITERATIONS="$2"
-                shift 2
-                ;;
-            --subcortex-lambda)
-                CUSTOM_SUBCORTEX_LAMBDA="$2"
-                shift 2
-                ;;
-            --subcortex-mu)
-                CUSTOM_SUBCORTEX_MU="$2"
-                shift 2
-                ;;
-            --subcortex-iterations)
-                CUSTOM_SUBCORTEX_ITERATIONS="$2"
                 shift 2
                 ;;
             -*)
@@ -376,6 +368,7 @@ validate_dependencies() {
     require_command "fslmaths" "FSL fslmaths"
     
     # External tools
+    require_command "python3" "Python 3"
     require_executable "${MESHGEOMETRY}" "meshgeometry"
     # tridecimator is optional: if not present we'll skip decimation or use meshlabserver
     if [[ -x "${TRIDECIMATOR}" ]]; then
@@ -389,6 +382,7 @@ validate_dependencies() {
     # Filter scripts
     require_file "${CORTEX_FILTER}" "Cortex filter script"
     require_file "${SUBCORTEX_FILTER}" "Subcortex filter script"
+    require_file "${RENDERER_SCRIPT}" "STL preview renderer"
     
     log_success "All dependencies validated"
 }
@@ -460,7 +454,7 @@ process_cortex() {
     # Apply smoothing filter
     log_debug "Applying Taubin smoothing filter..."
     run_cmd "Smooth ${hemi} mesh" \
-        "${MESHLABSERVER}" -i "${work_prefix}.dec.ply" -s "${CORTEX_FILTER}" -o "${output_file}" -m "sa"
+        "${MESHLABSERVER}" -i "${work_prefix}.dec.ply" -s "${ACTIVE_CORTEX_FILTER}" -o "${output_file}" -m "sa"
     
     log_success "${hemi} cortex processed"
 }
@@ -537,7 +531,7 @@ process_subcortex() {
         
         run_cmd "Smooth ${hemi} subcortex" \
             "${MESHLABSERVER}" -i "${work_dir}/subcortical_tmp_${hemi}.stl" \
-                -s "${SUBCORTEX_FILTER}" \
+                -s "${ACTIVE_SUBCORTEX_FILTER}" \
                 -o "${work_dir}/subcortical_${hemi}.stl" \
                 -m "sa"
     done
@@ -614,6 +608,8 @@ assemble_outputs() {
             "${MESHLABSERVER}" -i "${work_dir}/full_brain.stl" \
                 -o "${OUTPUT_DIR}/${subject}_desc-full.stl"
         outputs+=("${OUTPUT_DIR}/${subject}_desc-full.stl")
+
+        generate_full_model_views "${OUTPUT_DIR}/${subject}_desc-full.stl"
     fi
     
     # Compress outputs if requested
@@ -628,6 +624,40 @@ assemble_outputs() {
     fi
     
     log_success "Output assembly complete"
+}
+
+generate_runtime_filters() {
+    local work_dir="$1"
+
+    ACTIVE_CORTEX_FILTER="${work_dir}/taubin.runtime.cortex.mlx"
+    ACTIVE_SUBCORTEX_FILTER="${work_dir}/taubin.runtime.subcortex.mlx"
+
+    create_taubin_filter "${ACTIVE_CORTEX_FILTER}" \
+        "${CORTEX_LAMBDA}" "${CORTEX_TAU}" "${CORTEX_ITERATIONS}"
+    create_taubin_filter "${ACTIVE_SUBCORTEX_FILTER}" \
+        "${SUBCORTEX_LAMBDA}" "${SUBCORTEX_TAU}" "${SUBCORTEX_ITERATIONS}"
+
+    log_info "Cortex smoothing: lambda=${CORTEX_LAMBDA}, tau=${CORTEX_TAU}, iterations=${CORTEX_ITERATIONS}"
+    log_info "Subcortex smoothing: lambda=${SUBCORTEX_LAMBDA}, tau=${SUBCORTEX_TAU}, iterations=${SUBCORTEX_ITERATIONS}"
+}
+
+generate_full_model_views() {
+    local full_stl="$1"
+    local output_prefix="${full_stl%.stl}"
+
+    log_info "Generating sagittal/coronal/axial previews for full model..."
+    run_cmd "Render full-model PNG previews" \
+        python3 "${RENDERER_SCRIPT}" \
+            --input "${full_stl}" \
+            --output-prefix "${output_prefix}" \
+            --cortex-lambda "${CORTEX_LAMBDA}" \
+            --cortex-tau "${CORTEX_TAU}" \
+            --cortex-iterations "${CORTEX_ITERATIONS}" \
+            --subcortex-lambda "${SUBCORTEX_LAMBDA}" \
+            --subcortex-tau "${SUBCORTEX_TAU}" \
+            --subcortex-iterations "${SUBCORTEX_ITERATIONS}"
+
+    log_success "Generated previews: ${output_prefix}_sagittal.png, ${output_prefix}_coronal.png, ${output_prefix}_axial.png"
 }
 
 # -----------------------------------------------------------------------------
@@ -650,10 +680,7 @@ cleanup() {
 main() {
     local start_time
     start_time=$(date +%s)
-
-    # Capture original command line before parsing
-    ORIGINAL_CMD_LINE="$0 $*"
-
+    
     # Parse command line arguments
     parse_args "$@"
     
@@ -671,25 +698,9 @@ main() {
     local work_dir="${OUTPUT_DIR}/work"
     clean_dir "${work_dir}"
 
-    # Create custom filter files if any Taubin parameters were specified
-    if [[ -n "${CUSTOM_CORTEX_LAMBDA}" || -n "${CUSTOM_CORTEX_MU}" || -n "${CUSTOM_CORTEX_ITERATIONS}" ]]; then
-        local cortex_lambda="${CUSTOM_CORTEX_LAMBDA:-${DEFAULT_CORTEX_LAMBDA}}"
-        local cortex_mu="${CUSTOM_CORTEX_MU:-${DEFAULT_CORTEX_MU}}"
-        local cortex_iter="${CUSTOM_CORTEX_ITERATIONS:-${DEFAULT_CORTEX_ITERATIONS}}"
-        CORTEX_FILTER="${work_dir}/taubin.cortex.custom.mlx"
-        create_taubin_filter "${CORTEX_FILTER}" "${cortex_lambda}" "${cortex_mu}" "${cortex_iter}"
-        log_info "Using custom cortex filter: lambda=${cortex_lambda}, mu=${cortex_mu}, iterations=${cortex_iter}"
-    fi
-
-    if [[ -n "${CUSTOM_SUBCORTEX_LAMBDA}" || -n "${CUSTOM_SUBCORTEX_MU}" || -n "${CUSTOM_SUBCORTEX_ITERATIONS}" ]]; then
-        local subcortex_lambda="${CUSTOM_SUBCORTEX_LAMBDA:-${DEFAULT_SUBCORTEX_LAMBDA}}"
-        local subcortex_mu="${CUSTOM_SUBCORTEX_MU:-${DEFAULT_SUBCORTEX_MU}}"
-        local subcortex_iter="${CUSTOM_SUBCORTEX_ITERATIONS:-${DEFAULT_SUBCORTEX_ITERATIONS}}"
-        SUBCORTEX_FILTER="${work_dir}/taubin.subcortex.custom.mlx"
-        create_taubin_filter "${SUBCORTEX_FILTER}" "${subcortex_lambda}" "${subcortex_mu}" "${subcortex_iter}"
-        log_info "Using custom subcortex filter: lambda=${subcortex_lambda}, mu=${subcortex_mu}, iterations=${subcortex_iter}"
-    fi
-
+    # Build runtime smoothing filters from CLI parameters
+    generate_runtime_filters "${work_dir}"
+    
     # Calculate total steps
     local total_steps=2
     [[ "${SKIP_CORTEX}" != true ]] && total_steps=$((total_steps + 2))
@@ -718,29 +729,7 @@ main() {
     current_step=$((current_step + 1))
     log_step ${current_step} ${total_steps} "Assembling output files"
     assemble_outputs "${work_dir}"
-
-    # Write provenance log
-    local provenance_file="${OUTPUT_DIR}/sub-${SUBJECT_ID}_provenance.log"
-    local cortex_params="Cortex smoothing: lambda=${CUSTOM_CORTEX_LAMBDA:-${DEFAULT_CORTEX_LAMBDA}}, mu=${CUSTOM_CORTEX_MU:-${DEFAULT_CORTEX_MU}}, iterations=${CUSTOM_CORTEX_ITERATIONS:-${DEFAULT_CORTEX_ITERATIONS}}"
-    local subcortex_params="Subcortex smoothing: lambda=${CUSTOM_SUBCORTEX_LAMBDA:-${DEFAULT_SUBCORTEX_LAMBDA}}, mu=${CUSTOM_SUBCORTEX_MU:-${DEFAULT_SUBCORTEX_MU}}, iterations=${CUSTOM_SUBCORTEX_ITERATIONS:-${DEFAULT_SUBCORTEX_ITERATIONS}}"
-    local decimation_params="Decimation target: ${DECIMATION_TARGET}"
-    local skip_params="Skip cortex: ${SKIP_CORTEX}, Skip subcortex: ${SKIP_SUBCORTEX}"
-    local compress_params="Compress output: ${COMPRESS_OUTPUT}"
-
-    write_provenance_log "${provenance_file}" \
-        "${ORIGINAL_CMD_LINE}" \
-        "${VERSION}" \
-        "${SUBJECT_ID}" \
-        "${FREESURFER_DIR}" \
-        "${OUTPUT_DIR}" \
-        "${cortex_params}" \
-        "${subcortex_params}" \
-        "${decimation_params}" \
-        "${skip_params}" \
-        "${compress_params}"
-
-    log_info "Provenance log: ${provenance_file}"
-
+    
     # Cleanup
     current_step=$((current_step + 1))
     log_step ${current_step} ${total_steps} "Cleanup"

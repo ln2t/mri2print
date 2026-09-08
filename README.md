@@ -30,6 +30,8 @@ This tool takes the output of FreeSurfer's `recon-all` pipeline and generates hi
 - **Multiple output formats** - full brain, hemispheres, cortex-only, subcortex-only
 - **Automatic compression** - gzip output files by default
 - **Mesh smoothing** - Taubin smoothing for print-ready surfaces
+- **Automatic previews** - sagittal/coronal/axial PNG snapshots of the full model
+- **On-image parameter labels** - cortex/subcortex lambda, tau, and iterations
 
 ---
 
@@ -117,6 +119,7 @@ Install the following dependencies:
 | **FreeSurfer 6+** | Brain reconstruction tools | [freesurfer.net](https://surfer.nmr.mgh.harvard.edu/) |
 | **FSL 5+** | Image manipulation (`fslmaths`) | [fsl.fmrib.ox.ac.uk](https://fsl.fmrib.ox.ac.uk/fsl/) |
 | **pymeshlab** | Mesh filtering and smoothing | `pip install pymeshlab` |
+| **NumPy + Matplotlib** | PNG preview rendering | `pip install numpy matplotlib` |
 | **meshgeometry** | Surface format conversion | [github.com/r03ert0/meshgeometry](https://github.com/r03ert0/meshgeometry) |
 | **vcglib** (optional) | Mesh decimation | [github.com/cnr-isti-vclab/vcglib](https://github.com/cnr-isti-vclab/vcglib) |
 
@@ -156,13 +159,15 @@ PROCESSING OPTIONS:
   --no-compress                 Don't gzip the output STL files
 
 CORTEX SMOOTHING (Taubin filter):
-  --cortex-lambda <f>           Lambda parameter (default: 0.6, smoothing strength)
-  --cortex-mu <f>               Mu parameter (default: -0.6, inflation factor)
-  --cortex-iterations <n>       Number of iterations (default: 70)
+  --cortex-lambda <f>           Lambda parameter (default: 0.8, smoothing strength)
+  --cortex-tau <f>              Tau parameter (default: -0.9, inflation factor)
+  --cortex-mu <f>               Alias of --cortex-tau
+  --cortex-iterations <n>       Number of iterations (default: 100)
 
 SUBCORTEX SMOOTHING (Taubin filter):
   --subcortex-lambda <f>        Lambda parameter (default: 0.6)
-  --subcortex-mu <f>            Mu parameter (default: -0.53)
+  --subcortex-tau <f>           Tau parameter (default: -0.53)
+  --subcortex-mu <f>            Alias of --subcortex-tau
   --subcortex-iterations <n>    Number of iterations (default: 10)
 
 TOOL PATH OPTIONS:
@@ -237,20 +242,33 @@ The tool applies Taubin smoothing to create print-ready surfaces. These paramete
 | Parameter | Default | CLI Option | Effect |
 |-----------|---------|------------|--------|
 | Lambda | 0.6 | `--cortex-lambda` | Smoothing strength (positive = shrink) |
-| Mu | -0.6 | `--cortex-mu` | Inflation factor (negative = expand) |
-| Iterations | 70 | `--cortex-iterations` | Number of smoothing passes |
+| Tau | -0.9 | `--cortex-tau` / `--cortex-mu` | Inflation factor (negative = expand) |
+| Iterations | 100 | `--cortex-iterations` | Number of smoothing passes |
 
 **Subcortex defaults:**
 | Parameter | Default | CLI Option | Effect |
 |-----------|---------|------------|--------|
 | Lambda | 0.6 | `--subcortex-lambda` | Smoothing strength |
-| Mu | -0.53 | `--subcortex-mu` | Inflation factor |
+| Tau | -0.53 | `--subcortex-tau` / `--subcortex-mu` | Inflation factor |
 | Iterations | 10 | `--subcortex-iterations` | Number of smoothing passes |
 
 **Effect of parameters:**
 - **Iterations**: Higher = smoother but may lose fine details. Try 30-50 for more cortical detail, 100+ for very smooth prints.
 - **Lambda**: Controls shrinkage per iteration. Higher values = more aggressive smoothing.
-- **Mu**: Compensates for shrinkage. Should be negative and close to -lambda to preserve volume.
+- **Tau**: Compensates for shrinkage. Should be negative and close to -lambda to preserve volume.
+
+### PNG Preview Files
+
+For each generated `sub-<id>_desc-full.stl` model, the pipeline also creates:
+
+- `sub-<id>_desc-full_sagittal.png`
+- `sub-<id>_desc-full_coronal.png`
+- `sub-<id>_desc-full_axial.png`
+
+Each PNG includes an overlaid label summarizing the smoothing parameters used:
+
+- Cortex: lambda, tau, iterations
+- Subcortex: lambda, tau, iterations
 
 **Tips:**
 - For preserving sulci/gyri detail: reduce iterations (e.g., `--cortex-iterations 30`)
