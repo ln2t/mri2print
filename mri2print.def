@@ -17,11 +17,11 @@ From: ubuntu:22.04
     - vcglib (tridecimator)
     
     Usage:
-        apptainer run mri2print.sif <subject_id> [options]
+        apptainer run mri2print.sif INPUT_DIR OUTPUT_DIR [options]
         apptainer run mri2print.sif --help
     
     Example:
-        apptainer run --bind /data:/data mri2print.sif -f /data/freesurfer/sub-01 -o /data/output sub-01
+        apptainer run --bind /data:/data mri2print.sif /data/freesurfer /data/output
     
     For more information, see: https://github.com/arovai/mri2print
 
