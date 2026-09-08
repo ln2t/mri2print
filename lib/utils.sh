@@ -164,17 +164,27 @@ run_cmd() {
     local description="$1"
     shift
     local cmd=("$@")
+    local output=""
+    local exit_code=0
     
     log_debug "Running: ${cmd[*]}"
-    
+
+    # This function is used in scripts with `set -e`; temporarily disable
+    # errexit so we can handle failures ourselves and print useful diagnostics.
+    set +e
     if [[ ${VERBOSITY} -ge 3 ]]; then
         "${cmd[@]}"
+        exit_code=$?
     else
-        "${cmd[@]}" &> /dev/null
+        output=$("${cmd[@]}" 2>&1)
+        exit_code=$?
     fi
-    
-    local exit_code=$?
+    set -e
+
     if [[ ${exit_code} -ne 0 ]]; then
+        if [[ ${VERBOSITY} -lt 3 ]] && [[ -n "${output}" ]]; then
+            log_error "Command output: ${output}"
+        fi
         die "${description} failed with exit code ${exit_code}: ${cmd[*]}" ${exit_code}
     fi
     
@@ -187,12 +197,16 @@ run_cmd_capture() {
     local description="$1"
     shift
     local cmd=("$@")
-    local output
+    local output=""
+    local exit_code=0
     
     log_debug "Running: ${cmd[*]}"
-    
+
+    # Prevent `set -e` from aborting before we can capture and report output.
+    set +e
     output=$("${cmd[@]}" 2>&1)
-    local exit_code=$?
+    exit_code=$?
+    set -e
     
     if [[ ${exit_code} -ne 0 ]]; then
         log_error "Command output: ${output}"
