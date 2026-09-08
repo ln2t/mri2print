@@ -172,6 +172,7 @@ PROCESSING OPTIONS:
                                 (default: 10000000000 - effectively no decimation)
   --skip-cortex                 Skip cortical surface processing
   --skip-subcortex              Skip subcortical structure processing
+  --skip-previews               Skip generation of PNG preview images
   --no-compress                 Don't gzip the output STL files
 
 CORTEX SMOOTHING (Taubin filter):
