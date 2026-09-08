@@ -1,6 +1,6 @@
 <!DOCTYPE FilterScript>
 <FilterScript>
- <filter name="Simplification: Quadratic Edge Collapse Decimation">
+ <filter name="Simplification: Quadric Edge Collapse Decimation">
   <Param type="RichInt" name="TargetPerc" description="Percentage reduction" value="50"/>
   <Param type="RichInt" name="TargetFaceNum" description="Target face number" value="10000"/>
   <Param type="RichBool" name="PreserveBoundary" description="Preserve Boundary" value="true"/>
